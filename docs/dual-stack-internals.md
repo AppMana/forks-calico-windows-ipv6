@@ -549,4 +549,34 @@ no LoadBalancer IP allocation.
 The test used IPv4 and plain HTTP to measure the TCP peer independently of
 TLS or application tracing. A deployment using a Local NodePort also needs
 to direct incoming connections to nodes with a serving ingress endpoint.
-Multi-node failover, IPv6, and LAN hairpin NAT require separate tests.
+## Moving Linux ingress pods between nodes
+
+A second IPv4 lab run used two Linux nodes with the same Calico and kube-proxy
+versions. VyOS performed DNAT to a fixed private LoadBalancer VIP on port 443.
+Calico assigned the address from a dedicated manual LoadBalancer pool and
+advertised it over BGP. The Service used `externalTrafficPolicy: Local`.
+Each NGINX response returned its TCP peer and pod name. A second WAN port
+forwarded to node A's fixed NodePort as a control.
+
+| Placement of Ready endpoints | VIP /32 next hops learned by VyOS | Fresh WAN connections |
+|---|---|---|
+| Two pods on A | A | Both A pods answered with the client IP |
+| Two on A and two on B | A and B | The router installed one best path and the selected node served both its pods |
+| Two on B after removing A | B | Both B pods answered with the client IP. The fixed NodePort on A stopped answering |
+| Restore A and remove B | A | Both replacement A pods answered with the client IP |
+
+The router was configured for one eBGP forwarding path. With both nodes
+eligible it retained the previously selected next hop in each direction.
+A test of this topology should check both the BGP routes and the installed
+forwarding route, then identify the backend from the response.
+
+Readiness and routing converged at different times. One of 40 continuous
+fresh-connection probes failed during the staged moves. In a separate
+two-replica Deployment rollout from A to B, two of 11 failed despite
+`maxUnavailable: 0` and `maxSurge: 1`. With those rollout settings, a
+one-second HTTP readiness probe, `minReadySeconds: 5`, and a five-second
+`preStop` sleep that kept NGINX serving during withdrawal, four further
+alternating moves completed with **328 of 328** fresh connections returning
+the WAN client IP. These timings describe this lab. Hard node loss, existing
+TCP or media session continuity, IPv6, and LAN hairpin NAT were outside
+the experiment.
