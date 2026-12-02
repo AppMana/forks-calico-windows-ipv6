@@ -3,11 +3,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -33,8 +35,10 @@ type flowRecord struct {
 
 type sinkServer struct {
 	proto.UnimplementedFlowCollectorServer
-	mu  sync.Mutex
-	out *os.File
+	mu         sync.Mutex
+	out        *os.File
+	forwardURL string
+	httpClient *http.Client
 }
 
 func (s *sinkServer) Connect(stream proto.FlowCollector_ConnectServer) error {
@@ -68,6 +72,14 @@ func (s *sinkServer) Connect(stream proto.FlowCollector_ConnectServer) error {
 		if werr != nil {
 			return werr
 		}
+		if s.forwardURL != "" {
+			resp, ferr := s.httpClient.Post(s.forwardURL, "application/json", bytes.NewReader(b))
+			if ferr != nil {
+				fmt.Fprintf(os.Stderr, "forward to %s failed: %v\n", s.forwardURL, ferr)
+			} else {
+				_ = resp.Body.Close()
+			}
+		}
 		if err := stream.Send(&proto.FlowReceipt{}); err != nil {
 			return err
 		}
@@ -78,6 +90,7 @@ func runSink(args []string) error {
 	fs := flag.NewFlagSet("sink", flag.ExitOnError)
 	listen := fs.String("listen", "0.0.0.0:7443", "gRPC listen address")
 	outPath := fs.String("out", "/tmp/flows.jsonl", "output JSONL file path")
+	forwardURL := fs.String("forward-url", "", "optional HTTP endpoint (e.g. network-otel-ingester /ingest/goldmane) to forward each flow")
 	_ = fs.Parse(args)
 
 	f, err := os.OpenFile(*outPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
@@ -91,7 +104,11 @@ func runSink(args []string) error {
 		return err
 	}
 	srv := grpc.NewServer()
-	proto.RegisterFlowCollectorServer(srv, &sinkServer{out: f})
+	proto.RegisterFlowCollectorServer(srv, &sinkServer{
+		out:        f,
+		forwardURL: *forwardURL,
+		httpClient: &http.Client{Timeout: 5 * time.Second},
+	})
 	return srv.Serve(lis)
 }
 

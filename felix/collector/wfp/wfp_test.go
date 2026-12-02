@@ -200,3 +200,33 @@ func TestWFPCollectorStreamsToRealGoldmaneGRPCWithOptInFilter(t *testing.T) {
 		t.Fatalf("unexpected deny flow: %+v", gotDeny)
 	}
 }
+
+func TestDaemonOptionsFromEnvDefaultsDisabledAndOptInFilter(t *testing.T) {
+	t.Setenv("FELIX_WFPGOLDMANEENABLED", "")
+	t.Setenv("FELIX_WFPGOLDMANETRACELABEL", "")
+	opts := DaemonOptionsFromEnv()
+	if opts.Enabled {
+		t.Fatal("expected WFP Goldmane collector to default to disabled (zero overhead)")
+	}
+	if opts.TraceLabel != DefaultTraceLabel {
+		t.Fatalf("expected default trace label %q, got %q", DefaultTraceLabel, opts.TraceLabel)
+	}
+
+	t.Setenv("FELIX_WFPGOLDMANEENABLED", "true")
+	t.Setenv("FELIX_WFPGOLDMANETRACELABEL", "network.appmana.com/trace=full")
+	opts = DaemonOptionsFromEnv()
+	if !opts.Enabled {
+		t.Fatal("expected WFP Goldmane collector enabled when FELIX_WFPGOLDMANEENABLED=true")
+	}
+
+	filter := OptInTraceFilter(opts.TraceLabel)
+	if filter(WFPEvent{EventID: 5156}, EndpointMeta{Labels: []string{"app=normal"}}) {
+		t.Fatal("untraced 5156 Allow must be suppressed")
+	}
+	if !filter(WFPEvent{EventID: 5156}, EndpointMeta{Labels: []string{"network.appmana.com/trace=full"}}) {
+		t.Fatal("traced 5156 Allow must be emitted")
+	}
+	if !filter(WFPEvent{EventID: 5157}, EndpointMeta{Labels: []string{"app=normal"}}) {
+		t.Fatal("untraced 5157 Deny must ALWAYS be emitted")
+	}
+}

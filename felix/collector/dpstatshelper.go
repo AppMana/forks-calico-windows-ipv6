@@ -15,6 +15,8 @@
 package collector
 
 import (
+	"context"
+
 	log "github.com/sirupsen/logrus"
 
 	bpfconntrack "github.com/projectcalico/calico/felix/bpf/conntrack/timeouts"
@@ -23,6 +25,7 @@ import (
 	"github.com/projectcalico/calico/felix/collector/goldmane"
 	"github.com/projectcalico/calico/felix/collector/local"
 	"github.com/projectcalico/calico/felix/collector/types"
+	"github.com/projectcalico/calico/felix/collector/wfp"
 	"github.com/projectcalico/calico/felix/config"
 	"github.com/projectcalico/calico/felix/rules"
 	"github.com/projectcalico/calico/libcalico-go/lib/health"
@@ -74,6 +77,17 @@ func New(
 			log.WithError(err).Fatalf("Failed to create Flow Logs GoldmaneReporter.")
 		} else {
 			dispatchers[FlowLogsGoldmaneReporterName] = gd
+		}
+		if _, werr := wfp.MaybeStartFromEnv(
+			context.Background(),
+			goldmaneAddr,
+			configParams.TyphaCertFile,
+			configParams.TyphaKeyFile,
+			configParams.TyphaCAFile,
+			nil,
+			configParams.FlowLogsFlushInterval,
+		); werr != nil {
+			log.WithError(werr).Warn("Optional Windows WFP Goldmane collector did not start")
 		}
 	}
 	if configParams.FlowLogsLocalReporterEnabled() {
