@@ -1398,7 +1398,7 @@ func (c ipamClient) ReleaseIPs(ctx context.Context, ips ...ReleaseOptions) ([]ne
 		go func(cidr net.IPNet, ips []ReleaseOptions, hm map[string]*model.KVPair) {
 			defer sem.Release(1)
 			r := retVal{}
-			unalloc, err := c.releaseIPsFromBlock(ctx, config, hm, ips, cidr)
+			unalloc, err := c.releaseIPsFromPoolBlock(ctx, config, hm, ips, cidr)
 			if err != nil {
 				log.Errorf("Error releasing IPs: %v", err)
 				r.Error = err
@@ -1423,6 +1423,121 @@ func (c ipamClient) ReleaseIPs(ctx context.Context, ips ...ReleaseOptions) ([]ne
 		opts = append(opts, r.Released...)
 	}
 	return unallocated, opts, err
+}
+
+// releaseIPsFromPoolBlock releases ips from blockCIDR, the block their pool's
+// blockSize puts them in. Blocks of another size can overlap it when a pool's
+// blockSize changed while blocks of the old size still held addresses; an
+// address blockCIDR does not hold but such a block does is released from that
+// block instead. Without this, a release carrying the holder's sequence number
+// fails against blockCIDR's with an update conflict on every retry.
+func (c ipamClient) releaseIPsFromPoolBlock(ctx context.Context, config *IPAMConfig, handleMap map[string]*model.KVPair, ips []ReleaseOptions, blockCIDR net.IPNet) ([]net.IP, error) {
+	local, elsewhere, err := c.splitHeldElsewhere(ctx, ips, blockCIDR)
+	if err != nil {
+		return nil, err
+	}
+	var unallocated []net.IP
+	for holderCIDR, held := range elsewhere {
+		_, holder, err := net.ParseCIDR(holderCIDR)
+		if err != nil {
+			return nil, err
+		}
+		u, err := c.releaseIPsFromBlock(ctx, config, handleMap, held, *holder)
+		if err != nil {
+			return nil, err
+		}
+		unallocated = append(unallocated, u...)
+	}
+	if len(local) == 0 {
+		return unallocated, nil
+	}
+	u, err := c.releaseIPsFromBlock(ctx, config, handleMap, local, blockCIDR)
+	return append(unallocated, u...), err
+}
+
+// splitHeldElsewhere returns the ips blockCIDR does not hold but another block
+// does, keyed by that block's CIDR, and the rest. A request naming a handle or
+// a sequence number only moves to a block whose allocation matches both, so a
+// stale request still fails against blockCIDR as before. Blocks are listed only
+// when blockCIDR is missing or lacks one of the addresses.
+func (c ipamClient) splitHeldElsewhere(ctx context.Context, ips []ReleaseOptions, blockCIDR net.IPNet) ([]ReleaseOptions, map[string][]ReleaseOptions, error) {
+	var own *model.AllocationBlock
+	obj, err := c.blockReaderWriter.queryBlock(ctx, blockCIDR, "")
+	if err == nil {
+		own = obj.Value.(*model.AllocationBlock)
+	} else if _, ok := err.(cerrors.ErrorResourceDoesNotExist); !ok {
+		return nil, nil, err
+	}
+
+	var candidates []ReleaseOptions
+	local := []ReleaseOptions{}
+	for _, opts := range ips {
+		if own != nil && holdsAddress(own, opts) {
+			local = append(local, opts)
+		} else {
+			candidates = append(candidates, opts)
+		}
+	}
+	if len(candidates) == 0 {
+		return local, nil, nil
+	}
+
+	blocks, err := c.blockReaderWriter.client.List(ctx, model.BlockListOptions{}, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	elsewhere := map[string][]ReleaseOptions{}
+	for _, opts := range candidates {
+		holder := ""
+		for _, kvp := range blocks.KVPairs {
+			b := kvp.Value.(*model.AllocationBlock)
+			if b.CIDR.String() == blockCIDR.String() || !holdsMatching(b, opts) {
+				continue
+			}
+			holder = b.CIDR.String()
+			break
+		}
+		if holder == "" {
+			local = append(local, opts)
+			continue
+		}
+		log.WithFields(log.Fields{"ip": opts.Address, "poolBlock": blockCIDR.String(), "holder": holder}).Info(
+			"Releasing address from the overlapping block that holds it")
+		elsewhere[holder] = append(elsewhere[holder], opts)
+	}
+	return local, elsewhere, nil
+}
+
+// holdsAddress reports whether b has opts' address allocated and not cooling down.
+func holdsAddress(b *model.AllocationBlock, opts ReleaseOptions) bool {
+	ip := net.ParseIP(opts.Address)
+	if ip == nil || !b.CIDR.Contains(ip.IP) {
+		return false
+	}
+	ordinal, err := b.IPToOrdinal(*ip)
+	if err != nil {
+		return false
+	}
+	attrIdx := b.Allocations[ordinal]
+	return attrIdx != nil && b.Attributes[*attrIdx].ReleasedAt == nil
+}
+
+// holdsMatching is holdsAddress plus opts' handle and sequence number, when given.
+func holdsMatching(b *model.AllocationBlock, opts ReleaseOptions) bool {
+	if !holdsAddress(b, opts) {
+		return false
+	}
+	ordinal, _ := b.IPToOrdinal(*net.ParseIP(opts.Address))
+	if opts.SequenceNumber != nil && *opts.SequenceNumber != b.GetSequenceNumberForOrdinal(ordinal) {
+		return false
+	}
+	if opts.Handle != "" {
+		h := b.Attributes[*b.Allocations[ordinal]].HandleID
+		if h == nil || sanitizeHandle(*h) != opts.Handle {
+			return false
+		}
+	}
+	return true
 }
 
 func (c ipamClient) releaseIPsFromBlock(ctx context.Context, config *IPAMConfig, handleMap map[string]*model.KVPair, ips []ReleaseOptions, blockCIDR net.IPNet) ([]net.IP, error) {
