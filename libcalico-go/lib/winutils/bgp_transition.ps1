@@ -82,6 +82,29 @@ function Begin-CalicoBGPSessionTransition($Checkpoint) {
     }
 }
 
+# HNS moves the management address onto the new vEthernet adapter some
+# seconds after the L2Bridge is created; until then it does not exist at all.
+function Wait-CalicoManagementAddress($IPAddress, [int]$TimeoutSeconds = 60) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ($true) {
+        # Under $ErrorActionPreference='Stop' the missing-address error can
+        # still terminate; it means "not yet", like an empty result.
+        $addresses = @()
+        try {
+            $addresses = @(Get-NetIPAddress -IPAddress $IPAddress -ErrorAction Stop |
+                Where-Object { $_.IPAddress -eq $IPAddress -and $_.AddressState -eq 'Preferred' })
+            $lastError = [string]$addresses.Count + ' preferred instances'
+        } catch {
+            $lastError = $_.Exception.Message
+        }
+        if ($addresses.Count -eq 1) { return $addresses[0] }
+        if ([DateTime]::UtcNow -ge $deadline) {
+            throw ("final BGP management address " + $IPAddress + " is not uniquely ready after " + $TimeoutSeconds + "s: " + $lastError)
+        }
+        Start-Sleep -Milliseconds 500
+    }
+}
+
 function Complete-CalicoBGPSessionTransition($Checkpoint) {
     if (!(Test-Path -LiteralPath $Checkpoint)) { return }
     $state = Read-CalicoBGPSessionCheckpoint $Checkpoint
@@ -92,14 +115,12 @@ function Complete-CalicoBGPSessionTransition($Checkpoint) {
     if (!$binding.NetworkID -or !$binding.ManagementIP -or !$binding.EpochPath) {
         throw 'missing final HNS binding for BGP recovery'
     }
-    $addresses = @(Get-NetIPAddress -IPAddress $binding.ManagementIP -ErrorAction Stop |
-        Where-Object { $_.IPAddress -eq $binding.ManagementIP -and $_.AddressState -eq 'Preferred' })
-    if ($addresses.Count -ne 1) { throw 'final BGP management address is not uniquely ready' }
+    $address = Wait-CalicoManagementAddress $binding.ManagementIP
     $boot = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
     if (!$boot) { throw 'cannot determine BGP recovery boot identity' }
     $completed = @{
         NetworkID=$binding.NetworkID; ManagementIP=$binding.ManagementIP;
-        InterfaceIndex=$addresses[0].InterfaceIndex; BootTimeTicks=$boot.ToUniversalTime().Ticks.ToString()
+        InterfaceIndex=$address.InterfaceIndex; BootTimeTicks=$boot.ToUniversalTime().Ticks.ToString()
     }
     $rebound = $state.Rebound
     if (!$rebound -or $rebound.NetworkID -ne $completed.NetworkID -or

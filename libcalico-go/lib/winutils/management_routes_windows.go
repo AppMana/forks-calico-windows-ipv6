@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	log "github.com/sirupsen/logrus"
 )
 
 // The Windows package installs this same source for node-service.ps1.
@@ -62,6 +64,10 @@ func runManagementRouteCommand(command string) error {
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("management route transition: %w (%s)", err, output)
+	}
+	// Warnings, such as a route left active-only, must reach the caller's log.
+	if text := strings.TrimSpace(string(output)); text != "" {
+		log.Warn("management route transition: " + text)
 	}
 	return nil
 }

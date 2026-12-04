@@ -52,3 +52,41 @@ function Start-BgpPeer { throw 'must not start during Begin' }
 		t.Fatalf("resume did not finish checkpoint: %v", err)
 	}
 }
+
+// HNS rebinds the management address to the new vEthernet adapter some seconds
+// after the L2Bridge is created. Resuming BGP must wait for it, not fail.
+func TestNativeBGPCompletionWaitsForReboundManagementAddress(t *testing.T) {
+	checkpoint := filepath.Join(t.TempDir(), "bgp-checkpoint.json")
+	epoch := filepath.Join(t.TempDir(), "bridge-epoch.flag")
+	stubs := `
+function Get-Service { [pscustomobject]@{Name='RemoteAccess';Status='Running'} }
+function Get-NetIPAddress { [pscustomobject]@{IPAddress='192.0.2.20';InterfaceIndex=6;AddressState='Preferred'} }
+function Get-CimInstance { [pscustomobject]@{LastBootUpTime=[datetime]'2026-10-01T00:00:00Z';ProcessId=0} }
+function Stop-Service { param($Name, [switch]$Force, $WarningAction) }
+function Start-Service { param($Name) }
+$script:peer=[pscustomobject]@{PeerName='Mesh_192_0_2_10';LocalIPAddress='192.0.2.20';PeerIPAddress='192.0.2.10';PeerASN=64512;PeeringMode='Automatic';ConnectivityStatus='Connected'}
+function Get-BgpPeer { $script:peer }
+function Get-BgpRouteInformation { @() }
+function Stop-BgpPeer { $script:peer.ConnectivityStatus='Disconnected' }
+function Start-BgpPeer { $script:peer.ConnectivityStatus='Connecting' }
+`
+	if err := runManagementRouteCommand(stubs + bgpTransitionCommand(true, checkpoint, "bridge-2", "192.0.2.20", epoch)); err != nil {
+		t.Fatal(err)
+	}
+	rebinding := stubs + `
+$script:peer.ConnectivityStatus='Disconnected'
+$script:lookups=0
+function Get-NetIPAddress {
+    param($IPAddress)
+    $script:lookups++
+    if ($script:lookups -le 3) { throw "No MSFT_NetIPAddress objects found with property 'IPAddress' equal to '$IPAddress'." }
+    [pscustomobject]@{IPAddress='192.0.2.20';InterfaceIndex=6;AddressState='Preferred'}
+}
+`
+	if err := runManagementRouteCommand(rebinding + bgpTransitionCommand(false, checkpoint, "bridge-2", "192.0.2.20", epoch)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(checkpoint); !os.IsNotExist(err) {
+		t.Fatalf("resume did not finish checkpoint: %v", err)
+	}
+}

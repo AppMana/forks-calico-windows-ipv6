@@ -82,3 +82,57 @@ func TestNativeManagementRouteTransition(t *testing.T) {
 		t.Fatalf("successful restoration did not finish checkpoint: %v", err)
 	}
 }
+
+// After HNS rebinds the management adapter Windows can keep an administrator
+// route in the active store while its persistent copy is gone. Windows cannot
+// add a persistent-only copy beside it, so recovery keeps the working route
+// and finishes instead of failing.
+const storeAwareRouteCmdlets = `
+$script:stores=@{ActiveStore=@();PersistentStore=@()}
+function Get-NetIPAddress { [pscustomobject]@{IPAddress='192.0.2.20';InterfaceIndex=9} }
+function Get-NetRoute { param($PolicyStore); $script:stores[$PolicyStore] }
+function New-NetRoute {
+    param($DestinationPrefix,$NextHop,$InterfaceIndex,$RouteMetric,$PolicyStore)
+    if ($PolicyStore -eq 'PersistentStore') { throw 'Invalid parameter PolicyStore PersistentStore' }
+    $route=[pscustomobject]@{DestinationPrefix=$DestinationPrefix;NextHop=$NextHop;InterfaceIndex=$InterfaceIndex;RouteMetric=$RouteMetric;Protocol='NetMgmt'}
+    foreach ($store in @('ActiveStore','PersistentStore')) {
+        if (!$PolicyStore -or $PolicyStore -eq $store) {
+            if (@($script:stores[$store] | Where-Object { $_.DestinationPrefix -eq $DestinationPrefix -and $_.InterfaceIndex -eq $InterfaceIndex }).Count) { throw "Instance MSFT_NetRoute already exists in $store" }
+            $script:stores[$store]=@($script:stores[$store])+$route
+        }
+    }
+}
+function Assert-Stores($Active,$Persistent) {
+    if (@($script:stores.ActiveStore).Count -ne $Active -or @($script:stores.PersistentStore).Count -ne $Persistent) {
+        throw ('route stores active/persistent=' + @($script:stores.ActiveStore).Count + '/' + @($script:stores.PersistentStore).Count)
+    }
+}
+`
+
+func TestNativeActiveStoreOnlyManagementRouteDoesNotFailRecovery(t *testing.T) {
+	route := `[pscustomobject]@{DestinationPrefix='203.0.113.0/24';NextHop='192.0.2.1';InterfaceIndex=9;RouteMetric=77;Protocol='NetMgmt'}`
+	for name, tc := range map[string]struct{ setup, assert string }{
+		"kept active": {"", "Assert-Stores 1 0"},
+		"route writes refused": {
+			"\nfunction New-NetRoute { param($DestinationPrefix,$NextHop,$InterfaceIndex,$RouteMetric,$PolicyStore) throw 'Access is denied' }\n",
+			"Assert-Stores 1 0",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			checkpoint := filepath.Join(t.TempDir(), "checkpoint.json")
+			seed := "\n$script:stores.ActiveStore=@(" + route + ");$script:stores.PersistentStore=@(" + route + ")\n"
+			if err := runManagementRouteCommand(storeAwareRouteCmdlets + seed + managementRouteCommand(true, []byte("[]"), checkpoint)); err != nil {
+				t.Fatal(err)
+			}
+			activeOnly := "\n$script:stores.ActiveStore=@(" + route + ")\n" + tc.setup
+			complete := strings.Replace(managementRouteCommand(false, []byte("[]"), checkpoint),
+				"\nComplete-ManagementRouteTransition\n", "\nComplete-ManagementRouteTransition\n"+tc.assert+"\n", 1)
+			if err := runManagementRouteCommand(storeAwareRouteCmdlets + activeOnly + complete); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(checkpoint); !os.IsNotExist(err) {
+				t.Fatalf("recovery left a pending checkpoint: %v", err)
+			}
+		})
+	}
+}

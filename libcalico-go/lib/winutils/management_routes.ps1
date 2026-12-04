@@ -64,15 +64,21 @@ function Restore-ManagementRoutes($Snapshot)
             }
             $present[$store] = $routes.Count -gt 0
         }
+        # HNS adapter rebinds can drop the persistent copy of a route that
+        # still works. Windows cannot add a persistent-only copy beside an
+        # active route (New-NetRoute: invalid PolicyStore; netsh: object
+        # exists), and replacing the active route would cut the management
+        # path. Keep the working route and say it will not survive a reboot.
         if ($present['ActiveStore'] -and !$present['PersistentStore']) {
-            throw 'management route exists only in ActiveStore; refusing to replace it to change persistence'
+            Write-Warning ("management route " + $saved.DestinationPrefix + " via " + $saved.NextHop +
+                " survived HNS replacement only in ActiveStore; it is kept but will not survive a reboot")
         }
         $plan += [pscustomobject]@{Saved=$saved;Index=$index;Active=$present['ActiveStore'];Persistent=$present['PersistentStore']}
     }
     # Validate the entire plan before writing. Never remove routes or infer new
     # CIDRs/gateways; only restore the administrator's pre-creation intent.
     foreach ($item in $plan) {
-        if ($item.Active -and $item.Persistent) { continue }
+        if ($item.Active) { continue }
         $routeParameters = @{
             DestinationPrefix=$item.Saved.DestinationPrefix; NextHop=$item.Saved.NextHop;
             InterfaceIndex=$item.Index; RouteMetric=$item.Saved.RouteMetric; ErrorAction='Stop'
@@ -81,7 +87,8 @@ function Restore-ManagementRoutes($Snapshot)
         New-NetRoute @routeParameters | Out-Null
     }
     foreach ($item in $plan) {
-        foreach ($store in @('ActiveStore', 'PersistentStore')) {
+        $stores = if ($item.Active -and !$item.Persistent) { @('ActiveStore') } else { @('ActiveStore', 'PersistentStore') }
+        foreach ($store in $stores) {
             $restored = @(Get-NetRoute -PolicyStore $store -ErrorAction Stop | Where-Object {
                 $_.DestinationPrefix -eq $item.Saved.DestinationPrefix -and
                 $_.NextHop -eq $item.Saved.NextHop -and $_.RouteMetric -eq $item.Saved.RouteMetric -and
