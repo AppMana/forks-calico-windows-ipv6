@@ -183,9 +183,37 @@ jobs:
           path: windows-adapter/dist/
           if-no-files-found: error
 
+  build-calicoctl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Build calicoctl with source identity
+        run: |
+          mkdir -p calicoctl-dist
+          for target in linux/amd64 linux/arm64 windows/amd64; do
+            target_os="${target%/*}"
+            target_arch="${target#*/}"
+            suffix=""
+            if [ "$target_os" = windows ]; then suffix=".exe"; fi
+            CGO_ENABLED=0 GOOS="$target_os" GOARCH="$target_arch" go build -trimpath \
+              -ldflags "-s -w -X github.com/projectcalico/calico/pkg/buildinfo.Version=${IMAGE_TAG} -X github.com/projectcalico/calico/pkg/buildinfo.GitRevision=${GITHUB_SHA}" \
+              -o "calicoctl-dist/calicoctl-${target_os}-${target_arch}${suffix}" ./calicoctl/calicoctl
+          done
+          cd calicoctl-dist
+          sha256sum calicoctl-* > SHA256SUMS-calicoctl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: calicoctl-${{ github.sha }}
+          path: calicoctl-dist/
+          if-no-files-found: error
+
   release-windows-adapter:
     if: github.ref_type == 'tag'
-    needs: [build-windows-adapter, publish-manifest]
+    needs: [build-windows-adapter, build-calicoctl, publish-manifest]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -194,7 +222,11 @@ jobs:
         with:
           name: calico-windows-adapter-${{ github.sha }}
           path: adapter
-      - name: Attach adapter to the matching Calico release
+      - uses: actions/download-artifact@v4
+        with:
+          name: calicoctl-${{ github.sha }}
+          path: calicoctl
+      - name: Attach adapter and calicoctl to the matching Calico release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -202,7 +234,7 @@ jobs:
           if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "$GITHUB_REF_NAME"
           fi
-          gh release upload "$GITHUB_REF_NAME" adapter/*
+          gh release upload "$GITHUB_REF_NAME" adapter/* calicoctl/*
 
   test-linux-appmana:
     runs-on: ubuntu-latest
