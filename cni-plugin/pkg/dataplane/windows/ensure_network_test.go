@@ -24,6 +24,8 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+
+	"github.com/projectcalico/calico/libcalico-go/lib/winutils"
 )
 
 // mockHNS simulates HNS network operations for testing.
@@ -54,6 +56,7 @@ type mockHNS struct {
 	createCalls          int
 	deleteCalls          int
 	deleteErr            error
+	getErr               error
 	createErr            error
 	createFailFor        int
 	partialCreateOnError bool
@@ -92,11 +95,10 @@ func (m *mockHNS) BeginBGPSessionTransition(*logrus.Entry) error                
 func (m *mockHNS) CompleteBGPSessionTransition(*logrus.Entry, *HNSNetworkInfo) error { return nil }
 
 func (m *mockHNS) GetByName(name string) (*HNSNetworkInfo, error) {
-	n, ok := m.networks[name]
-	if !ok {
-		return nil, fmt.Errorf("not found")
+	if m.getErr != nil {
+		return nil, m.getErr
 	}
-	return n, nil
+	return m.networks[name], nil
 }
 
 func (m *mockHNS) Delete(network *HNSNetworkInfo) error {
@@ -276,9 +278,15 @@ func testLogger() *logrus.Entry {
 	return logrus.NewEntry(l)
 }
 
+var recordedDeletions []winutils.HNSNetworkDeletion
+
 func init() {
 	preCreateNetworkSleep = 0
 	createNetworkRetrySleep = func(int) time.Duration { return 0 }
+	recordHNSNetworkDeletion = func(r winutils.HNSNetworkDeletion) error {
+		recordedDeletions = append(recordedDeletions, r)
+		return nil
+	}
 }
 
 // Model a second Calico process winning Create while this caller is between

@@ -24,6 +24,8 @@ import (
 
 	apiv3 "github.com/projectcalico/api/pkg/apis/projectcalico/v3"
 	"github.com/sirupsen/logrus"
+
+	"github.com/projectcalico/calico/libcalico-go/lib/winutils"
 )
 
 // Tuning knobs for the create-and-verify ManagementIPv6 pinning loop.
@@ -248,6 +250,22 @@ func networkNeedsRecreateWithOptions(existing *HNSNetworkInfo, subNet *net.IPNet
 	return false
 }
 
+// networkIntent states who is reconciling the Calico network and what the
+// requested subnets are known to be.
+type networkIntent struct {
+	// caller names the reconciler in logs and deletion records.
+	caller string
+	// startup is calico-node startup. Its subnets are the node's IPAM blocks
+	// from EnsureBlock, so it may replace a bridge whose subnets or
+	// management addresses differ.
+	startup bool
+	// confirmed reports that this invocation read the requested subnets and
+	// management addresses from the datastore: they are IPAM blocks of a
+	// listed IPPool and the node's BGP addresses were read successfully. A
+	// per-pod ADD mutates HNS only on confirmed intent.
+	confirmed bool
+}
+
 // ensureNetworkExistsWithAPI creates or validates the Calico HNS L2Bridge network.
 //
 // mgmtIP / mgmtIPv6 are the host's BGP/cluster IPs (typically populated
@@ -257,49 +275,153 @@ func networkNeedsRecreateWithOptions(existing *HNSNetworkInfo, subNet *net.IPNet
 // addresses to the management OS. Empty string means "let HNS pick from
 // the underlying NIC" (the legacy behaviour).
 func ensureNetworkExistsWithAPI(networkName string, subNet *net.IPNet, subNetV6 *net.IPNet, mgmtIP, mgmtIPv6 string, logger *logrus.Entry, api HNSNetworkAPI) (*HNSNetworkInfo, error) {
-	return ensureNetworkExistsWithAPIOptions(networkName, subNet, subNetV6, mgmtIP, mgmtIPv6, false, logger, api)
+	return ensureNetworkExistsWithIntent(networkName, subNet, subNetV6, mgmtIP, mgmtIPv6, networkIntent{caller: "CNI ADD", confirmed: true}, logger, api)
 }
 
 func ensureNetworkExistsWithAPIAllowRecreate(networkName string, subNet *net.IPNet, subNetV6 *net.IPNet, mgmtIP, mgmtIPv6 string, logger *logrus.Entry, api HNSNetworkAPI) (*HNSNetworkInfo, error) {
-	return ensureNetworkExistsWithAPIOptions(networkName, subNet, subNetV6, mgmtIP, mgmtIPv6, true, logger, api)
+	return ensureNetworkExistsWithIntent(networkName, subNet, subNetV6, mgmtIP, mgmtIPv6, networkIntent{caller: "calico-node startup", startup: true, confirmed: true}, logger, api)
 }
 
-func ensureNetworkExistsWithAPIOptions(networkName string, subNet *net.IPNet, subNetV6 *net.IPNet, mgmtIP, mgmtIPv6 string, allowExistingL2BridgeRecreate bool, logger *logrus.Entry, api HNSNetworkAPI) (*HNSNetworkInfo, error) {
-	var err error
-	createNetwork := true
+// isHostPrefix reports a /32 or /128: one address, never a network subnet.
+// Calico IPAM returns these for an address reused by a rebuilt sandbox.
+func isHostPrefix(subnet *net.IPNet) bool {
+	if subnet == nil {
+		return false
+	}
+	ones, bits := subnet.Mask.Size()
+	return ones == bits
+}
 
-	hnsNetwork, _ := api.GetByName(networkName)
+// networkSubnetFor returns the network's subnet containing ip, or nil.
+func networkSubnetFor(network *HNSNetworkInfo, ip net.IP) *net.IPNet {
+	if network == nil || ip == nil {
+		return nil
+	}
+	for _, s := range network.Subnets {
+		_, subnet, err := net.ParseCIDR(s.AddressPrefix)
+		if err == nil && subnet.Contains(ip) && (subnet.IP.To4() == nil) == (ip.To4() == nil) {
+			return subnet
+		}
+	}
+	return nil
+}
+
+// networkIPv4Subnet returns the network's IPv4 subnet, or nil.
+func networkIPv4Subnet(network *HNSNetworkInfo) *net.IPNet {
+	for _, s := range network.Subnets {
+		if _, subnet, err := net.ParseCIDR(s.AddressPrefix); err == nil && subnet.IP.To4() != nil {
+			return subnet
+		}
+	}
+	return nil
+}
+
+// networkServesPod reports whether the network already carries the pod's
+// addresses, whatever prefix length the IPAM result used for them.
+func networkServesPod(network *HNSNetworkInfo, subNet, subNetV6 *net.IPNet) bool {
+	if subNet != nil && networkSubnetFor(network, subNet.IP) == nil {
+		return false
+	}
+	if subNetV6 != nil && networkSubnetFor(network, subNetV6.IP) == nil {
+		return false
+	}
+	return true
+}
+
+func describeSubnets(network *HNSNetworkInfo) string {
+	var prefixes []string
+	for _, s := range network.Subnets {
+		prefixes = append(prefixes, s.AddressPrefix)
+	}
+	return "[" + strings.Join(prefixes, " ") + "]"
+}
+
+func describeRequest(subNet, subNetV6 *net.IPNet) string {
+	request := subNet.String()
+	if subNetV6 != nil {
+		request += " " + subNetV6.String()
+	}
+	return "[" + request + "]"
+}
+
+// replacementReason decides whether an existing network must be replaced.
+// It returns a non-empty reason only for a positively confirmed difference,
+// and an error when the network must be kept but cannot serve the request.
+func replacementReason(existing *HNSNetworkInfo, subNet, subNetV6 *net.IPNet, mgmtIP, mgmtIPv6 string, intent networkIntent) (string, error) {
+	request := describeRequest(subNet, subNetV6)
+	if intent.startup {
+		if !networkNeedsRecreateWithOptions(existing, subNet, subNetV6, mgmtIP, mgmtIPv6, true) {
+			return "", nil
+		}
+		if networkSubnetsNeedRecreate(existing, subNet, subNetV6) {
+			return fmt.Sprintf("%s: HNS network subnets %s differ from this node's IPAM blocks %s", intent.caller, describeSubnets(existing), request), nil
+		}
+		return fmt.Sprintf("%s: HNS ManagementIP %q/%q differs from the node's BGP addresses %q/%q",
+			intent.caller, existing.ManagementIP, existing.ManagementIPv6, mgmtIP, mgmtIPv6), nil
+	}
+	staleManagement := mgmtIP != "" && existing.ManagementIP != "" && existing.ManagementIP != mgmtIP
+	if networkServesPod(existing, subNet, subNetV6) {
+		if staleManagement && existing.Type == "L2Bridge" {
+			return "", fmt.Errorf("existing HNS network %s has stale ManagementIP values; refusing to delete live L2Bridge from per-pod CNI path", existing.Name)
+		}
+		if !staleManagement {
+			return "", nil
+		}
+	}
+	if isHostPrefix(subNet) || isHostPrefix(subNetV6) {
+		return "", fmt.Errorf("pod addresses %s are outside HNS network %s subnets %s and the IPAM result carries no block prefix; refusing to replace the network", request, existing.Name, describeSubnets(existing))
+	}
+	if !intent.confirmed {
+		return "", fmt.Errorf("pod subnets %s differ from HNS network %s subnets %s but the datastore did not confirm them; refusing to replace the network", request, existing.Name, describeSubnets(existing))
+	}
+	if staleManagement {
+		return fmt.Sprintf("%s: HNS network subnets %s and ManagementIP %q differ from the confirmed IPAM blocks %s and BGP address %q", intent.caller, describeSubnets(existing), existing.ManagementIP, request, mgmtIP), nil
+	}
+	return fmt.Sprintf("%s: HNS network subnets %s do not contain the pod's confirmed IPAM blocks %s", intent.caller, describeSubnets(existing), request), nil
+}
+
+func ensureNetworkExistsWithIntent(networkName string, subNet *net.IPNet, subNetV6 *net.IPNet, mgmtIP, mgmtIPv6 string, intent networkIntent, logger *logrus.Entry, api HNSNetworkAPI) (*HNSNetworkInfo, error) {
+	// Only a successful lookup says whether the network exists. HNS errors
+	// (RPC unavailable, service restarting) are never treated as absence.
+	hnsNetwork, err := api.GetByName(networkName)
+	if err != nil {
+		return nil, fmt.Errorf("look up HNS network %s: %w", networkName, err)
+	}
+	reason := ""
 	if hnsNetwork != nil {
-		if !networkNeedsRecreateWithOptions(hnsNetwork, subNet, subNetV6, mgmtIP, mgmtIPv6, allowExistingL2BridgeRecreate) {
-			createNetwork = false
-			logger.Infof("Found existing HNS network [%+v]", hnsNetwork)
-		} else if hnsNetwork.Type == "L2Bridge" && !allowExistingL2BridgeRecreate && !networkSubnetsNeedRecreate(hnsNetwork, subNet, subNetV6) {
-			err := fmt.Errorf("existing HNS network %s has stale ManagementIP values; refusing to delete live L2Bridge from per-pod CNI path", networkName)
-			logger.WithError(err).Warnf("HNS network %s exists with matching pod subnets but ManagementIP values do not match desired config", networkName)
+		reason, err = replacementReason(hnsNetwork, subNet, subNetV6, mgmtIP, mgmtIPv6, intent)
+		if err != nil {
+			logger.WithError(err).Warnf("Keeping HNS network %s [%+v]", networkName, hnsNetwork)
 			return nil, err
 		}
-	} else if !allowExistingL2BridgeRecreate && subNetV6 == nil && windowsIPv6SupportEnabled() {
-		err := fmt.Errorf("HNS network %s is missing while Windows IPv6 support is enabled; refusing to create IPv4-only L2Bridge from per-pod CNI path", networkName)
-		logger.WithError(err).Warn("Startup reconciliation must create the shared dual-stack L2Bridge network before pod CNI ADD")
-		return nil, err
-	}
-
-	if createNetwork {
-		if hnsNetwork != nil {
-			// The network exists but the requested pod subnets don't match
-			// (for example, the IPv6 pool rotated after a DHCPv6-PD prefix
-			// change). L2Bridge subnets can't be modified dynamically
-			// (microsoft/hcsshim#786), so delete and recreate it. This is
-			// intentionally allowed from the per-pod CNI path: pods using
-			// the old block must be recreated after an IPPool rotation, and
-			// the first pod using the new block is the component that knows
-			// the desired replacement subnet.
-			logger.Warnf("HNS network %s exists but subnets do not match desired config. "+
-				"Deleting and recreating network; existing pods will be disrupted.", networkName)
+		if reason == "" {
+			logger.Infof("Found existing HNS network [%+v]", hnsNetwork)
 		}
+	} else {
+		if !intent.startup {
+			if isHostPrefix(subNet) || isHostPrefix(subNetV6) {
+				return nil, fmt.Errorf("HNS network %s is missing and pod addresses %s carry no block prefix; refusing to create it from the per-pod CNI path", networkName, describeRequest(subNet, subNetV6))
+			}
+			if !intent.confirmed {
+				return nil, fmt.Errorf("HNS network %s is missing and the datastore did not confirm pod subnets %s; refusing to create it from the per-pod CNI path", networkName, describeRequest(subNet, subNetV6))
+			}
+			if subNetV6 == nil && windowsIPv6SupportEnabled() {
+				err := fmt.Errorf("HNS network %s is missing while Windows IPv6 support is enabled; refusing to create IPv4-only L2Bridge from per-pod CNI path", networkName)
+				logger.WithError(err).Warn("Startup reconciliation must create the shared dual-stack L2Bridge network before pod CNI ADD")
+				return nil, err
+			}
+		}
+		reason = fmt.Sprintf("%s: HNS network %s does not exist", intent.caller, networkName)
 	}
 
-	if createNetwork {
+	if reason != "" {
+		previous := hnsNetwork
+		if previous != nil {
+			// L2Bridge subnets can't be modified dynamically
+			// (microsoft/hcsshim#786): replacing the network disrupts every
+			// pod on it, so it only happens for the confirmed reason above.
+			logger.Warnf("Replacing HNS network %s; existing pods will be disrupted. Reason: %s", networkName, reason)
+		}
 		if err := api.BeginManagementRouteTransition(logger); err != nil {
 			return nil, fmt.Errorf("checkpoint management routes before HNS replacement: %w", err)
 		}
@@ -309,67 +431,14 @@ func ensureNetworkExistsWithAPIOptions(networkName string, subNet *net.IPNet, su
 		if err := api.BeginBGPSessionTransition(logger); err != nil {
 			return nil, fmt.Errorf("close BGP sessions before HNS replacement: %w", err)
 		}
-		if err := cleanupBlockingHNSNetworks(networkName, logger, api); err != nil {
+		if err := cleanupBlockingHNSNetworks(networkName, previous, false, reason, logger, api); err != nil {
 			return nil, err
 		}
 		// Wait for the adapter to become available after deleting networks.
 		time.Sleep(preCreateNetworkSleep)
 
-		addressPrefix := subNet.String()
-		gatewayAddress := getNthIP(subNet, 1)
-
-		subnets := []interface{}{
-			map[string]interface{}{
-				"AddressPrefix":  addressPrefix,
-				"GatewayAddress": gatewayAddress.String(),
-			},
-		}
-		if subNetV6 != nil {
-			gwV6 := getNthIP(subNetV6, 1)
-			subnets = append(subnets, map[string]interface{}{
-				"AddressPrefix":  subNetV6.String(),
-				"GatewayAddress": gwV6.String(),
-			})
-		}
-
-		req := map[string]interface{}{
-			"Name":    networkName,
-			"Type":    "L2Bridge",
-			"Subnets": subnets,
-		}
-		if subNetV6 != nil {
-			req["IPv6"] = true
-		}
-		// Force-pin ManagementIP / ManagementIPv6 so HNS doesn't pick the
-		// wrong address from the NIC. Without these, HNS auto-selects the
-		// first IPv6 (typically the SLAAC-derived GUA), and VFP drops NS
-		// for any other host IPv6 — including the ULA we use for stable
-		// BGP. The hcsshim Go struct (v0.11.x, v0.14.x) doesn't declare
-		// ManagementIPv6, but the underlying HNS REST API accepts it as
-		// an input field (and reports it back on GET).
-		if mgmtIP != "" {
-			req["ManagementIP"] = mgmtIP
-		}
-		if mgmtIPv6 != "" {
-			req["ManagementIPv6"] = mgmtIPv6
-		}
-		// Pin NetworkAdapterName when CALICO_HNS_ADAPTER_NAME is set in
-		// the env. Without it, HNS searches its NIC list for one that
-		// has the requested ManagementIP AND has the vms_pp (Hyper-V
-		// Extensible Virtual Switch) binding ENABLED — and on a fresh
-		// node where the placeholder External L2Bridge was just deleted
-		// (10s sleep above isn't always enough), Windows has already
-		// disabled vms_pp on the management NIC, so the search fails
-		// with HCN_E_ADAPTER_NOT_FOUND (0x803b0006). Specifying
-		// NetworkAdapterName makes HNS use the named adapter directly
-		// without doing the binding-aware search.
-		// node-service.ps1 derives this from IP_AUTODETECTION_METHOD's
-		// cidr= prefix and exports it before invoking calico-node.exe.
-		if adapterName := chooseHNSNetworkAdapterName(os.Getenv("CALICO_HNS_ADAPTER_NAME"), mgmtIP, logger); adapterName != "" {
-			req["NetworkAdapterName"] = adapterName
-		}
-
-		reqStr, err := json.Marshal(req)
+		adapterName := chooseHNSNetworkAdapterName(os.Getenv("CALICO_HNS_ADAPTER_NAME"), mgmtIP, logger)
+		reqStr, err := networkCreateRequest(networkName, subNet, subNetV6, mgmtIP, mgmtIPv6, adapterName)
 		if err != nil {
 			logger.Errorf("Error in converting to json format")
 			return nil, err
@@ -378,10 +447,9 @@ func ensureNetworkExistsWithAPIOptions(networkName string, subNet *net.IPNet, su
 		// One-shot pre-create strip: the simpler approach. PS-side
 		// Strip in node-service.ps1 already ran on calico-node startup.
 		// We re-strip now in case SLAAC re-added the GUA in the gap,
-		// then create. If HNS still picks the wrong v6, the next CNI
-		// invocation will detect the mismatch via networkNeedsRecreate
-		// and try again with another fresh strip. Eventually HNS
-		// scans during a window where the GUA is gone.
+		// then create. If HNS still picks the wrong v6, the next startup
+		// reconciliation detects the mismatch and tries again with
+		// another fresh strip.
 		//
 		// This is INTENTIONALLY simpler than the previous
 		// disable-RouterDiscovery + retry-loop approach which caused
@@ -389,61 +457,177 @@ func ensureNetworkExistsWithAPIOptions(networkName string, subNet *net.IPNet, su
 		// Trading complete first-attempt success for system stability.
 		if mgmtIPv6 != "" {
 			if stripErr := api.StripNonDesiredHostIPv6(mgmtIPv6, logger); stripErr != nil {
-				logger.WithError(stripErr).Warn("StripNonDesiredHostIPv6 failed; HNS may pin the wrong ManagementIPv6 — will retry next CNI invocation")
+				logger.WithError(stripErr).Warn("StripNonDesiredHostIPv6 failed; HNS may pin the wrong ManagementIPv6")
 			}
 		}
 
-		logger.Infof("Attempting to create HNS network, request: %v", string(reqStr))
-		var createErr error
-		for attempt := 0; attempt < 10; attempt++ {
-			if attempt > 0 {
-				// Another CNI ADD or node startup may have completed the
-				// shared network while we were creating it. Never delete a
-				// compatible winner: it may already carry live endpoints.
-				// The legacy HNS API includes the HRESULT in its error
-				// text. Only ALREADY_EXISTS establishes a competing owner;
-				// adapter failures can leave an incomplete object instead.
-				if strings.Contains(strings.ToLower(createErr.Error()), "0x803b0010") {
-					existing, lookupErr := api.GetByName(networkName)
-					if lookupErr != nil {
-						return nil, fmt.Errorf("inspect concurrent HNS network: %w", lookupErr)
-					}
-					if existing == nil || existing.Type != "L2Bridge" || networkNeedsRecreateWithOptions(existing, subNet, subNetV6, mgmtIP, mgmtIPv6, allowExistingL2BridgeRecreate) {
-						return nil, fmt.Errorf("concurrent HNS network does not match requested configuration; refusing to delete it: %w", createErr)
-					}
-					hnsNetwork, createErr = existing, nil
-					logger.Infof("Reusing concurrently created HNS network [%+v]", existing)
-					break
-				}
-				// HNS can return an error after creating a partial network
-				// object. Clean before each retry so the next create is not
-				// blocked by HCN_E_NETWORK_ALREADY_EXISTS.
-				if err := cleanupBlockingHNSNetworks(networkName, logger, api); err != nil {
-					return nil, err
-				}
-				time.Sleep(preCreateNetworkSleep)
+		logger.Infof("Attempting to create HNS network, request: %v", reqStr)
+		hnsNetwork, err = createNetworkWithRetries(networkName, reqStr, intent.caller, func(existing *HNSNetworkInfo) bool {
+			if existing.Type != "L2Bridge" {
+				return false
 			}
-			hnsNetwork, createErr = api.Create(string(reqStr))
-			if createErr == nil {
-				break
+			r, err := replacementReason(existing, subNet, subNetV6, mgmtIP, mgmtIPv6, networkIntent{caller: intent.caller, startup: true})
+			return err == nil && r == ""
+		}, logger, api)
+		if err != nil {
+			logger.Errorf("unable to create network [%v] after retries, error: %v", networkName, err)
+			if previous == nil {
+				return nil, err
 			}
-			delay := createNetworkRetrySleep(attempt + 1)
-			logger.WithError(createErr).Warnf("HNS network creation attempt %d/10 failed, retrying in %v", attempt+1, delay)
-			time.Sleep(delay)
-		}
-		if createErr != nil {
-			logger.Errorf("unable to create network [%v] after retries, error: %v", networkName, createErr)
-			return nil, createErr
+			// Never leave the node without a Calico network: put back the
+			// network this invocation removed before reporting the failure.
+			restored, restoreErr := restoreNetwork(previous, adapterName, intent.caller, logger, api)
+			if restoreErr != nil {
+				return nil, fmt.Errorf("replace HNS network %s: %w; restoring the previous network also failed: %v", networkName, err, restoreErr)
+			}
+			if finishErr := finishNetworkTransition(restored, logger, api); finishErr != nil {
+				return restored, fmt.Errorf("replace HNS network %s: %w; restored the previous network but %v", networkName, err, finishErr)
+			}
+			return restored, fmt.Errorf("replace HNS network %s: %w; restored the previous network %s", networkName, err, restored.Id)
 		}
 		logger.Infof("Created HNS network [%v] as %+v", networkName, hnsNetwork)
 	}
 
 	// Also finish an interrupted transition when the replacement network
-	// already exists. A failed restoration must not report a successful ADD.
-	if err := api.CompleteManagementRouteTransition(logger); err != nil {
-		return nil, fmt.Errorf("restore management routes after HNS replacement: %w", err)
+	// already exists. A failed restoration must not report a successful ADD,
+	// but the caller still gets the network so it can finish making it
+	// usable (host endpoint, forwarding) before reporting the failure.
+	if err := finishNetworkTransition(hnsNetwork, logger, api); err != nil {
+		return hnsNetwork, err
 	}
+	return hnsNetwork, nil
+}
 
+func networkCreateRequest(networkName string, subNet, subNetV6 *net.IPNet, mgmtIP, mgmtIPv6, adapterName string) (string, error) {
+	subnets := []interface{}{
+		map[string]interface{}{
+			"AddressPrefix":  subNet.String(),
+			"GatewayAddress": getNthIP(subNet, 1).String(),
+		},
+	}
+	if subNetV6 != nil {
+		subnets = append(subnets, map[string]interface{}{
+			"AddressPrefix":  subNetV6.String(),
+			"GatewayAddress": getNthIP(subNetV6, 1).String(),
+		})
+	}
+	req := map[string]interface{}{
+		"Name":    networkName,
+		"Type":    "L2Bridge",
+		"Subnets": subnets,
+	}
+	if subNetV6 != nil {
+		req["IPv6"] = true
+	}
+	// Force-pin ManagementIP / ManagementIPv6 so HNS doesn't pick the
+	// wrong address from the NIC. Without these, HNS auto-selects the
+	// first IPv6 (typically the SLAAC-derived GUA), and VFP drops NS
+	// for any other host IPv6 — including the ULA we use for stable
+	// BGP. The hcsshim Go struct (v0.11.x, v0.14.x) doesn't declare
+	// ManagementIPv6, but the underlying HNS REST API accepts it as
+	// an input field (and reports it back on GET).
+	if mgmtIP != "" {
+		req["ManagementIP"] = mgmtIP
+	}
+	if mgmtIPv6 != "" {
+		req["ManagementIPv6"] = mgmtIPv6
+	}
+	// Pin NetworkAdapterName when CALICO_HNS_ADAPTER_NAME is set in
+	// the env. Without it, HNS searches its NIC list for one that
+	// has the requested ManagementIP AND has the vms_pp (Hyper-V
+	// Extensible Virtual Switch) binding ENABLED — and on a fresh
+	// node where the placeholder External L2Bridge was just deleted
+	// (10s sleep above isn't always enough), Windows has already
+	// disabled vms_pp on the management NIC, so the search fails
+	// with HCN_E_ADAPTER_NOT_FOUND (0x803b0006). Specifying
+	// NetworkAdapterName makes HNS use the named adapter directly
+	// without doing the binding-aware search.
+	// node-service.ps1 derives this from IP_AUTODETECTION_METHOD's
+	// cidr= prefix and exports it before invoking calico-node.exe.
+	if adapterName != "" {
+		req["NetworkAdapterName"] = adapterName
+	}
+	reqStr, err := json.Marshal(req)
+	return string(reqStr), err
+}
+
+// createNetworkWithRetries creates the network, removing partial objects a
+// failed attempt left behind. acceptConcurrent decides whether a network that
+// another Calico process created meanwhile can be used as is.
+func createNetworkWithRetries(networkName, request, caller string, acceptConcurrent func(*HNSNetworkInfo) bool, logger *logrus.Entry, api HNSNetworkAPI) (*HNSNetworkInfo, error) {
+	var network *HNSNetworkInfo
+	var createErr error
+	for attempt := 0; attempt < 10; attempt++ {
+		if attempt > 0 {
+			// Another CNI ADD or node startup may have completed the
+			// shared network while we were creating it. Never delete a
+			// compatible winner: it may already carry live endpoints.
+			// The legacy HNS API includes the HRESULT in its error
+			// text. Only ALREADY_EXISTS establishes a competing owner;
+			// adapter failures can leave an incomplete object instead.
+			if strings.Contains(strings.ToLower(createErr.Error()), "0x803b0010") {
+				existing, lookupErr := api.GetByName(networkName)
+				if lookupErr != nil {
+					return nil, fmt.Errorf("inspect concurrent HNS network: %w", lookupErr)
+				}
+				if existing == nil || !acceptConcurrent(existing) {
+					return nil, fmt.Errorf("concurrent HNS network does not match requested configuration; refusing to delete it: %w", createErr)
+				}
+				logger.Infof("Reusing concurrently created HNS network [%+v]", existing)
+				return existing, nil
+			}
+			// HNS can return an error after creating a partial network
+			// object. Clean before each retry so the next create is not
+			// blocked by HCN_E_NETWORK_ALREADY_EXISTS.
+			reason := fmt.Sprintf("%s: remove the partial network left by failed create attempt %d (%v)", caller, attempt, createErr)
+			if err := cleanupBlockingHNSNetworks(networkName, nil, true, reason, logger, api); err != nil {
+				return nil, err
+			}
+			time.Sleep(preCreateNetworkSleep)
+		}
+		network, createErr = api.Create(request)
+		if createErr == nil {
+			return network, nil
+		}
+		delay := createNetworkRetrySleep(attempt + 1)
+		logger.WithError(createErr).Warnf("HNS network creation attempt %d/10 failed, retrying in %v", attempt+1, delay)
+		time.Sleep(delay)
+	}
+	return nil, createErr
+}
+
+// restoreNetwork recreates a network this invocation deleted, with the
+// subnets and management address it had.
+func restoreNetwork(previous *HNSNetworkInfo, adapterName, caller string, logger *logrus.Entry, api HNSNetworkAPI) (*HNSNetworkInfo, error) {
+	var subNet, subNetV6 *net.IPNet
+	for _, s := range previous.Subnets {
+		_, subnet, err := net.ParseCIDR(s.AddressPrefix)
+		if err != nil {
+			return nil, fmt.Errorf("previous subnet %q: %w", s.AddressPrefix, err)
+		}
+		if subnet.IP.To4() != nil && subNet == nil {
+			subNet = subnet
+		} else if subnet.IP.To4() == nil && subNetV6 == nil {
+			subNetV6 = subnet
+		}
+	}
+	if subNet == nil {
+		return nil, fmt.Errorf("previous network %s had no IPv4 subnet", previous.Name)
+	}
+	request, err := networkCreateRequest(previous.Name, subNet, subNetV6, previous.ManagementIP, previous.ManagementIPv6, adapterName)
+	if err != nil {
+		return nil, err
+	}
+	logger.Warnf("Restoring previous HNS network %s, request: %s", previous.Name, request)
+	return createNetworkWithRetries(previous.Name, request, caller+" restoring the previous network", func(existing *HNSNetworkInfo) bool {
+		return existing.Type == "L2Bridge" && !networkSubnetsNeedRecreate(existing, subNet, subNetV6)
+	}, logger, api)
+}
+
+func finishNetworkTransition(network *HNSNetworkInfo, logger *logrus.Entry, api HNSNetworkAPI) error {
+	if err := api.CompleteManagementRouteTransition(logger); err != nil {
+		return fmt.Errorf("restore management routes after HNS replacement: %w", err)
+	}
 	// HNS resets WeakHost / Forwarding to Disabled on every L2Bridge
 	// (re)create. Reconcile here so the host accepts cross-node pod
 	// traffic that lands on vEthernet (Ethernet) destined for a pod
@@ -454,34 +638,70 @@ func ensureNetworkExistsWithAPIOptions(networkName string, subNet *net.IPNet, su
 	if whErr := api.EnsureWeakHost(logger); whErr != nil {
 		logger.WithError(whErr).Warn("EnsureWeakHost failed; cross-node Linux->Win pod traffic may be dropped until a successor invocation reconciles")
 	}
-	if err := api.CompleteBGPSessionTransition(logger, hnsNetwork); err != nil {
-		return nil, fmt.Errorf("resume BGP sessions after HNS replacement: %w", err)
+	if err := api.CompleteBGPSessionTransition(logger, network); err != nil {
+		return fmt.Errorf("resume BGP sessions after HNS replacement: %w", err)
 	}
-
-	return hnsNetwork, err
+	return nil
 }
 
-func cleanupBlockingHNSNetworks(networkName string, logger *logrus.Entry, api HNSNetworkAPI) error {
+// cleanupBlockingHNSNetworks removes what prevents creating networkName.
+// expected is the network this invocation evaluated and decided to replace;
+// nil means networkName was absent. removePartial removes whatever network of
+// that name a failed create attempt of this invocation left behind.
+func cleanupBlockingHNSNetworks(networkName string, expected *HNSNetworkInfo, removePartial bool, reason string, logger *logrus.Entry, api HNSNetworkAPI) error {
 	// External: only delete if it's the L2Bridge placeholder our own
 	// node-service.ps1 created (or a stale leftover of same shape).
 	// We must NOT touch unrelated Externals (Overlay, Hyper-V VM
 	// switches, etc.) — preserved by the type==L2Bridge guard.
-	if n, _ := api.GetByName("External"); n != nil && n.Type == "L2Bridge" {
+	external, err := api.GetByName("External")
+	if err != nil {
+		return fmt.Errorf("look up External network before recreate: %w", err)
+	}
+	if external != nil && external.Type == "L2Bridge" {
 		logger.Infof("Removing L2Bridge network %q to free the physical adapter", "External")
-		if err := api.Delete(n); err != nil {
+		if err := deleteHNSNetworkAudited(api, external, reason+"; remove the External placeholder L2Bridge holding the adapter", logger); err != nil {
 			return fmt.Errorf("delete External network before recreate: %w", err)
+		}
+	}
+	n, err := api.GetByName(networkName)
+	if err != nil {
+		return fmt.Errorf("look up %s network before recreate: %w", networkName, err)
+	}
+	if n == nil {
+		return nil
+	}
+	if !removePartial {
+		if expected == nil {
+			return fmt.Errorf("HNS network %s appeared while it was being created; refusing to delete it", networkName)
+		}
+		if expected.Id != "" && !strings.EqualFold(n.Id, expected.Id) {
+			return fmt.Errorf("HNS network %s changed identity from %s to %s; refusing to delete it", networkName, expected.Id, n.Id)
 		}
 	}
 	// networkName ("Calico"): we own this name, so delete a stale
 	// network of ANY type with this name.
-	if n, _ := api.GetByName(networkName); n != nil {
-		logger.Infof("Removing existing %q network (Type=%s) before recreate", networkName, n.Type)
-		if err := api.Delete(n); err != nil {
-			return fmt.Errorf("delete %s network before recreate: %w", networkName, err)
-		}
+	logger.Infof("Removing existing %q network (Type=%s) before recreate", networkName, n.Type)
+	if err := deleteHNSNetworkAudited(api, n, reason, logger); err != nil {
+		return fmt.Errorf("delete %s network before recreate: %w", networkName, err)
 	}
 	return nil
 }
+
+// deleteHNSNetworkAudited is the only way Calico's CNI and node startup delete
+// an HNS network: every deletion is logged and recorded on the host with the
+// deleting process, its code path and its reason.
+func deleteHNSNetworkAudited(api HNSNetworkAPI, network *HNSNetworkInfo, reason string, logger *logrus.Entry) error {
+	logger.WithFields(logrus.Fields{"network": network.Name, "id": network.Id, "type": network.Type, "reason": reason}).Warn("Deleting HNS network")
+	err := api.Delete(network)
+	record := winutils.NewHNSNetworkDeletion(network.Name, network.Id, network.Type, reason, err)
+	logger.WithFields(logrus.Fields{"process": record.Process, "pid": record.PID, "ppid": record.PPID, "codePath": record.CodePath}).Warn(record.Message())
+	if recordErr := recordHNSNetworkDeletion(record); recordErr != nil {
+		logger.WithError(recordErr).Error("Failed to record HNS network deletion on the host")
+	}
+	return err
+}
+
+var recordHNSNetworkDeletion = winutils.RecordHNSNetworkDeletion
 
 func chooseHNSNetworkAdapterName(envAdapterName, mgmtIP string, logger *logrus.Entry) string {
 	if mgmtIP == "" {
@@ -671,4 +891,41 @@ func mustParseCIDR(s string) *net.IPNet {
 		panic(fmt.Sprintf("mustParseCIDR(%q): %v", s, err))
 	}
 	return n
+}
+
+// subnetsAreIPAMBlocks reports whether each subnet is exactly one IPAM block
+// of a listed IPPool: the prefix length an AutoAssign result carries for an
+// address from this node's affine block.
+func subnetsAreIPAMBlocks(pools []apiv3.IPPool, subnets ...*net.IPNet) bool {
+	for _, subnet := range subnets {
+		if subnet == nil {
+			continue
+		}
+		ones, bits := subnet.Mask.Size()
+		if ones == bits || !subnet.IP.Equal(subnet.IP.Mask(subnet.Mask)) {
+			return false
+		}
+		found := false
+		for _, pool := range pools {
+			_, cidr, err := net.ParseCIDR(pool.Spec.CIDR)
+			if err != nil || !cidr.Contains(subnet.IP) || (cidr.IP.To4() == nil) != (subnet.IP.To4() == nil) {
+				continue
+			}
+			blockSize := pool.Spec.BlockSize
+			if blockSize == 0 {
+				blockSize = 26
+				if bits == 128 {
+					blockSize = 122
+				}
+			}
+			if blockSize == ones {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }

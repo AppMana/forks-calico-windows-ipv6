@@ -33,6 +33,7 @@ import (
 	"github.com/juju/clock"
 	"github.com/juju/errors"
 	"github.com/juju/mutex"
+	apiv3 "github.com/projectcalico/api/pkg/apis/projectcalico/v3"
 	"github.com/sirupsen/logrus"
 	"k8s.io/apimachinery/pkg/util/wait"
 
@@ -118,10 +119,6 @@ func acquireLock() (mutex.Releaser, error) {
 	return m, nil
 }
 
-func SetupL2bridgeNetwork(networkName string, subNet *net.IPNet, subNetV6 *net.IPNet, mgmtIP, mgmtIPv6 string, logger *logrus.Entry) (*hcsshim.HNSNetwork, error) {
-	return setupL2bridgeNetwork(networkName, subNet, subNetV6, mgmtIP, mgmtIPv6, false, logger)
-}
-
 func SetupL2bridgeNetworkAllowRecreate(networkName string, subNet *net.IPNet, subNetV6 *net.IPNet, mgmtIP, mgmtIPv6 string, logger *logrus.Entry) (*hcsshim.HNSNetwork, error) {
 	// Node startup runs outside DoNetworking, which already holds this
 	// process-shared lock through network creation and pod attachment.
@@ -132,25 +129,34 @@ func SetupL2bridgeNetworkAllowRecreate(networkName string, subNet *net.IPNet, su
 		return nil, err
 	}
 	defer m.Release()
-	return setupL2bridgeNetwork(networkName, subNet, subNetV6, mgmtIP, mgmtIPv6, true, logger)
+	return setupL2bridgeNetwork(networkName, subNet, subNetV6, mgmtIP, mgmtIPv6, networkIntent{caller: "calico-node startup", startup: true, confirmed: true}, logger)
 }
 
-func setupL2bridgeNetwork(networkName string, subNet *net.IPNet, subNetV6 *net.IPNet, mgmtIP, mgmtIPv6 string, allowExistingL2BridgeRecreate bool, logger *logrus.Entry) (*hcsshim.HNSNetwork, error) {
-	var hnsNetwork *hcsshim.HNSNetwork
-	var err error
-	if allowExistingL2BridgeRecreate {
-		hnsNetwork, err = EnsureNetworkExistsAllowRecreate(networkName, subNet, subNetV6, mgmtIP, mgmtIPv6, logger)
-	} else {
-		hnsNetwork, err = EnsureNetworkExists(networkName, subNet, subNetV6, mgmtIP, mgmtIPv6, logger)
-	}
-	if err != nil {
+func setupL2bridgeNetwork(networkName string, subNet *net.IPNet, subNetV6 *net.IPNet, mgmtIP, mgmtIPv6 string, intent networkIntent, logger *logrus.Entry) (*hcsshim.HNSNetwork, error) {
+	info, transitionErr := ensureNetworkExistsWithIntent(networkName, subNet, subNetV6, mgmtIP, mgmtIPv6, intent, logger, defaultHNS)
+	if info == nil {
 		logger.Errorf("Unable to create hns network %s", networkName)
+		return nil, transitionErr
+	}
+	hnsNetwork, err := hcsshim.GetHNSNetworkByName(info.Name)
+	if err != nil {
 		return nil, err
+	}
+
+	// The host endpoint belongs to the network's own IPv4 block: not to the
+	// prefix length of whichever IPAM result led here, and after a failed
+	// replacement, to the block of the restored network.
+	hostSubnet := networkSubnetFor(hcsshimNetworkToInfo(hnsNetwork), subNet.IP)
+	if hostSubnet == nil && transitionErr != nil {
+		hostSubnet = networkIPv4Subnet(hcsshimNetworkToInfo(hnsNetwork))
+	}
+	if hostSubnet == nil {
+		return nil, fmt.Errorf("HNS network %s has no subnet containing %s", networkName, subNet.IP)
 	}
 
 	// Create host hns endpoint
 	epName := networkName + "_ep"
-	hnsEndpoint, err := CreateAndAttachHostEP(epName, hnsNetwork, subNet, logger)
+	hnsEndpoint, err := CreateAndAttachHostEP(epName, hnsNetwork, hostSubnet, logger)
 	if err != nil {
 		logger.Errorf("Unable to create host hns endpoint %s", epName)
 		return nil, err
@@ -164,8 +170,14 @@ func setupL2bridgeNetwork(networkName string, subNet *net.IPNet, subNetV6 *net.I
 		logger.Errorf("Failed to enable forwarding : %v", err)
 		return nil, err
 	}
+	if transitionErr != nil {
+		// The network works; the pending route or BGP step is retried by
+		// the next reconciliation without touching the network again.
+		logger.WithError(transitionErr).Error("Calico network is up but its host transition is incomplete")
+		return nil, transitionErr
+	}
 
-	return hnsNetwork, err
+	return hnsNetwork, nil
 }
 
 func SetupVxlanNetwork(networkName string, subNet *net.IPNet, vni uint64, logger *logrus.Entry) (*hcsshim.HNSNetwork, error) {
@@ -242,7 +254,7 @@ func (d *windowsDataplane) DoNetworking(
 
 	// We need to know the IPAM pools to program the correct NAT exclusion list.  Look those up
 	// before we take the global lock.
-	allIPAMPools, natOutgoing, err := lookupIPAMPools(ctx, podIP, calicoClient)
+	allIPAMPools, natOutgoing, pools, err := lookupIPAMPools(ctx, podIP, calicoClient)
 	if err != nil {
 		d.logger.WithError(err).Error("Failed to look up IPAM pools")
 		return "", "", err
@@ -276,10 +288,26 @@ func (d *windowsDataplane) DoNetworking(
 		// silently auto-selects the first address on the underlying NIC
 		// (typically a SLAAC GUA), and VFP drops NS for any other host
 		// IPv6 — including the ULA we want to use for stable BGP across
-		// DHCPv6-PD prefix rotations. Failure to read the node spec is
-		// non-fatal; we fall back to legacy behaviour.
-		mgmtIP, mgmtIPv6 := lookupNodeBGPIPs(ctx, calicoClient, d.conf, d.logger)
-		hnsNetwork, err = SetupL2bridgeNetwork(networkName, subNet, subNetV6, mgmtIP, mgmtIPv6, d.logger)
+		// DHCPv6-PD prefix rotations. If the node spec cannot be read the
+		// existing network is still usable, but it is never replaced.
+		mgmtIP, mgmtIPv6, nodeErr := lookupNodeBGPIPs(ctx, calicoClient, d.conf, d.logger)
+		intent := networkIntent{
+			caller:    "CNI ADD for container " + args.ContainerID,
+			confirmed: nodeErr == nil && subnetsAreIPAMBlocks(pools, subNet, subNetV6),
+		}
+		hnsNetwork, err = setupL2bridgeNetwork(networkName, subNet, subNetV6, mgmtIP, mgmtIPv6, intent, d.logger)
+		if err == nil {
+			// Endpoint gateways come from the network's own subnets: a
+			// reused address arrives as a host-length prefix.
+			info := hcsshimNetworkToInfo(hnsNetwork)
+			if subNet = networkSubnetFor(info, podIP); subNet == nil {
+				err = fmt.Errorf("HNS network %s has no subnet containing %s", networkName, podIP)
+			} else if podIPv6 != nil {
+				if subNetV6 = networkSubnetFor(info, podIPv6); subNetV6 == nil {
+					err = fmt.Errorf("HNS network %s has no subnet containing %s", networkName, podIPv6)
+				}
+			}
+		}
 	}
 	if err != nil {
 		d.logger.Errorf("Unable to create hns network %s", networkName)
@@ -354,16 +382,18 @@ func lookupIPAMPools(
 ) (
 	cidrs []*net.IPNet,
 	natOutgoing bool,
+	pools []apiv3.IPPool,
 	err error,
 ) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	pools, err := calicoClient.IPPools().List(ctx, options.ListOptions{})
+	list, err := calicoClient.IPPools().List(ctx, options.ListOptions{})
 	if err != nil {
 		return
 	}
-	cidrs, natOutgoing = filterIPAMPools(pools.Items, podIP)
+	pools = list.Items
+	cidrs, natOutgoing = filterIPAMPools(pools, podIP)
 	return
 }
 
@@ -407,7 +437,14 @@ func ensureVxlanNetworkExists(networkName string, subNet *net.IPNet, vni uint64,
 	if createNetwork {
 		// Delete stale network after detaching any attached HCN namespace endpoints
 		if existingNetwork != nil {
-			if err := deleteNetworkWithEndpoints(existingNetwork.Id, realNetworkDeletion{}); err != nil {
+			err := deleteNetworkWithEndpoints(existingNetwork.Id, realNetworkDeletion{})
+			reason := fmt.Sprintf("VXLAN network %s (type %s, subnets %v) does not carry subnet %s with VNI %d", existingNetwork.Name, existingNetwork.Type, existingNetwork.Subnets, expectedAddressPrefix, expectedVNI)
+			record := winutils.NewHNSNetworkDeletion(existingNetwork.Name, existingNetwork.Id, existingNetwork.Type, reason, err)
+			logger.Warn(record.Message())
+			if recordErr := recordHNSNetworkDeletion(record); recordErr != nil {
+				logger.WithError(recordErr).Error("Failed to record HNS network deletion on the host")
+			}
+			if err != nil {
 				logger.Errorf("Unable to delete existing network [%v], error: %v", existingNetwork.Name, err)
 				return nil, err
 			}
@@ -497,6 +534,9 @@ type realHNS struct{}
 
 func (r *realHNS) GetByName(name string) (*HNSNetworkInfo, error) {
 	n, err := hcsshim.GetHNSNetworkByName(name)
+	if _, notFound := err.(hcsshim.NetworkNotFoundError); notFound { //nolint:errorlint // hcsshim returns this value unwrapped
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -837,14 +877,6 @@ func EnsureNetworkExists(networkName string, subNet *net.IPNet, subNetV6 *net.IP
 	return hcsshim.GetHNSNetworkByName(info.Name)
 }
 
-func EnsureNetworkExistsAllowRecreate(networkName string, subNet *net.IPNet, subNetV6 *net.IPNet, mgmtIP, mgmtIPv6 string, logger *logrus.Entry) (*hcsshim.HNSNetwork, error) {
-	info, err := ensureNetworkExistsWithAPIAllowRecreate(networkName, subNet, subNetV6, mgmtIP, mgmtIPv6, logger, defaultHNS)
-	if err != nil {
-		return nil, err
-	}
-	return hcsshim.GetHNSNetworkByName(info.Name)
-}
-
 // lookupNodeBGPIPs returns the IP addresses Calico has chosen for this
 // node's BGP source — i.e. the result of IP_AUTODETECTION_METHOD /
 // IP6_AUTODETECTION_METHOD applied at calico-node -startup. These are
@@ -852,23 +884,23 @@ func EnsureNetworkExistsAllowRecreate(networkName string, subNet *net.IPNet, sub
 // "fd42:1234:1:0:200:5eff:fe00:1/64". We strip the prefix length
 // because HNS expects bare IPs in ManagementIP/ManagementIPv6.
 //
-// Returns ("","") on any error or missing data so callers can fall back
-// to legacy HNS auto-pick behaviour. The CNI process is launched by
+// Returns empty addresses when the node has no BGP spec, and an error when
+// the node could not be read. The CNI process is launched by
 // containerd, not the calico-node-windows HostProcess pod, so resolve the
 // node name from the CNI netconf/nodename_file instead of relying on pod env.
-func lookupNodeBGPIPs(ctx context.Context, calicoClient calicoclient.Interface, conf types.NetConf, logger *logrus.Entry) (string, string) {
+func lookupNodeBGPIPs(ctx context.Context, calicoClient calicoclient.Interface, conf types.NetConf, logger *logrus.Entry) (string, string, error) {
 	nodeName := determineWindowsCNINodename(conf, logger)
 	if nodeName == "" {
 		logger.Warn("Cannot determine node name; HNS ManagementIP/v6 will be auto-picked")
-		return "", ""
+		return "", "", fmt.Errorf("cannot determine node name")
 	}
 	node, err := calicoClient.Nodes().Get(ctx, nodeName, options.GetOptions{})
 	if err != nil {
 		logger.WithError(err).Warnf("Failed to look up node %s; HNS ManagementIP/v6 will be auto-picked", nodeName)
-		return "", ""
+		return "", "", err
 	}
 	if node.Spec.BGP == nil {
-		return "", ""
+		return "", "", nil
 	}
 	stripPrefix := func(s string) string {
 		if i := strings.IndexByte(s, '/'); i >= 0 {
@@ -876,7 +908,7 @@ func lookupNodeBGPIPs(ctx context.Context, calicoClient calicoclient.Interface, 
 		}
 		return s
 	}
-	return stripPrefix(node.Spec.BGP.IPv4Address), stripPrefix(node.Spec.BGP.IPv6Address)
+	return stripPrefix(node.Spec.BGP.IPv4Address), stripPrefix(node.Spec.BGP.IPv6Address), nil
 }
 
 func determineWindowsCNINodename(conf types.NetConf, logger *logrus.Entry) string {
