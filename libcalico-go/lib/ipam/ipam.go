@@ -479,6 +479,39 @@ func (c ipamClient) prepareAffinityBlocksForHost(ctx context.Context, config *IP
 	return poolsAllowedByUse, allowedAffBlocks, nil
 }
 
+// releaseReservedEmptyBlocks releases the affinity of each affine block that has no unreserved address left and
+// holds nothing but host-reserved addresses. Such a block can never satisfy a request, yet it counts against the
+// per-host block limit; on a node limited to one block (Windows) it would otherwise fail every assignment.
+// It returns the affine blocks the host still owns.
+func (c ipamClient) releaseReservedEmptyBlocks(ctx context.Context, config *IPAMConfig, affinityCfg AffinityConfig, affBlocks []net.IPNet, reservations addrFilter) []net.IPNet {
+	logCtx := log.WithFields(log.Fields{string(affinityCfg.AffinityType): affinityCfg.Host})
+	var kept []net.IPNet
+	for _, cidr := range affBlocks {
+		obj, err := c.blockReaderWriter.queryBlock(ctx, cidr, "")
+		if err != nil {
+			kept = append(kept, cidr)
+			continue
+		}
+		b := blockFromBackend(config, obj.Value.(*model.AllocationBlock))
+		if b.NumFreeAddresses(reservations) > 0 || !b.empty() {
+			kept = append(kept, cidr)
+			continue
+		}
+		seq := b.SequenceNumber
+		err = c.blockReaderWriter.releaseBlockAffinity(ctx, config, affinityCfg, cidr, releaseAffinityOpts{
+			RequireEmpty:                true,
+			RequiredBlockSequenceNumber: &seq,
+		})
+		if err != nil {
+			logCtx.WithError(err).WithField("block", cidr).Info("Could not release reserved affine block")
+			kept = append(kept, cidr)
+			continue
+		}
+		logCtx.WithField("block", cidr).Info("Released affine block that is reserved and holds no addresses")
+	}
+	return kept
+}
+
 // filterPoolsByUse returns a slice containing the subset of the input pools that are allowed for the given use.
 // Handles defaulting of the allowed uses if not specified on the pool.
 func filterPoolsByUse(pools []v3.IPPool, use v3.IPPoolAllowedUse) []v3.IPPool {
@@ -751,6 +784,11 @@ func (c ipamClient) autoAssign(ctx context.Context, num int, handleID *string, a
 		maxNumBlocks = 20
 	}
 	logCtx.Debugf("Host must not use more than %d blocks", maxNumBlocks)
+
+	if numBlocksOwned >= maxNumBlocks {
+		affBlocks = c.releaseReservedEmptyBlocks(ctx, config, affinityCfg, affBlocks, reservations)
+		numBlocksOwned = len(affBlocks)
+	}
 
 	ia := &IPAMAssignments{
 		IPVersion:        version,

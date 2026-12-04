@@ -73,6 +73,18 @@ func (m *memStore) client() *fakeClient {
 		m.updates[k]++
 		return copyKVP(stored), nil
 	}
+	fc.createFuncs["default"] = func(_ context.Context, object *model.KVPair) (*model.KVPair, error) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		k := object.Key.String()
+		if _, ok := m.kvs[k]; ok {
+			return nil, cerrors.ErrorResourceAlreadyExists{Identifier: object.Key}
+		}
+		stored := copyKVP(object)
+		stored.Revision = "1"
+		m.kvs[k] = stored
+		return copyKVP(stored), nil
+	}
 	fc.deleteKVPFuncs["default"] = func(_ context.Context, object *model.KVPair) (*model.KVPair, error) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -98,6 +110,16 @@ func (m *memStore) client() *fakeClient {
 				if _, ok := kvp.Key.(model.IPAMHandleKey); ok {
 					out.KVPairs = append(out.KVPairs, copyKVP(kvp))
 				}
+			case model.BlockAffinityListOptions:
+				o := list.(model.BlockAffinityListOptions)
+				k, ok := kvp.Key.(model.BlockAffinityKey)
+				if !ok || (o.Host != "" && k.Host != o.Host) || (o.AffinityType != "" && k.AffinityType != o.AffinityType) {
+					continue
+				}
+				if o.IPVersion != 0 && ((o.IPVersion == 4) != k.CIDR.Addr().Is4()) {
+					continue
+				}
+				out.KVPairs = append(out.KVPairs, copyKVP(kvp))
 			}
 		}
 		return out, nil
@@ -118,6 +140,9 @@ func copyKVP(kvp *model.KVPair) *model.KVPair {
 			b.SequenceNumberForAllocation[k] = s
 		}
 		c.Value = &b
+	case *model.BlockAffinity:
+		a := *v
+		c.Value = &a
 	case *model.IPAMHandle:
 		h := *v
 		h.Block = map[string]int{}
