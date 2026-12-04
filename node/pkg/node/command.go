@@ -25,16 +25,19 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
+	"k8s.io/client-go/kubernetes"
 
 	confdConfig "github.com/projectcalico/calico/confd/pkg/config"
 	confd "github.com/projectcalico/calico/confd/pkg/run"
 	felix "github.com/projectcalico/calico/felix/daemon"
 	"github.com/projectcalico/calico/lib/logrusr"
+	"github.com/projectcalico/calico/libcalico-go/lib/winutils"
 	"github.com/projectcalico/calico/node/cmd/calico-node/bpf"
 	"github.com/projectcalico/calico/node/pkg/allocateip"
 	"github.com/projectcalico/calico/node/pkg/cni"
 	"github.com/projectcalico/calico/node/pkg/flowlogs"
 	"github.com/projectcalico/calico/node/pkg/health"
+	"github.com/projectcalico/calico/node/pkg/hnsaudit"
 	"github.com/projectcalico/calico/node/pkg/hostpathinit"
 	"github.com/projectcalico/calico/node/pkg/lifecycle/shutdown"
 	"github.com/projectcalico/calico/node/pkg/lifecycle/startup"
@@ -58,6 +61,7 @@ func NewCommand() *cobra.Command {
 		newShutdownCommand(),
 		newNodeServicesCommand(),
 		newMonitorAddressesCommand(),
+		newReportHNSDeletionsCommand(),
 		newAllocateTunnelAddrsCommand(),
 		newMonitorTokenCommand(),
 		newCompleteStartupCommand(),
@@ -184,6 +188,33 @@ func newNodeServicesCommand() *cobra.Command {
 			nodeservices.Run()
 		},
 	}
+}
+
+func newReportHNSDeletionsCommand() *cobra.Command {
+	var statePath string
+	cmd := &cobra.Command{
+		Use:   "report-hns-deletions",
+		Short: "Report the host's recorded HNS network deletions as Kubernetes Events",
+		Run: func(cmd *cobra.Command, args []string) {
+			logrus.SetFormatter(&logrusr.Formatter{Component: "report-hns-deletions"})
+			config, err := winutils.BuildConfigFromFlags("", os.Getenv("KUBECONFIG"))
+			if err != nil {
+				logrus.WithError(err).Fatal("Failed to build Kubernetes client configuration")
+			}
+			config.Timeout = 10 * time.Second
+			clientset, err := kubernetes.NewForConfig(config)
+			if err != nil {
+				logrus.WithError(err).Fatal("Failed to create Kubernetes client")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			if err := hnsaudit.Report(ctx, clientset, utils.DetermineNodeName(), statePath); err != nil {
+				logrus.WithError(err).Fatal("Failed to report HNS network deletions")
+			}
+		},
+	}
+	cmd.Flags().StringVar(&statePath, "state", `C:\var\lib\calico\hns-network-deletions.reported`, "File holding the deletion log offset already reported")
+	return cmd
 }
 
 func newMonitorAddressesCommand() *cobra.Command {

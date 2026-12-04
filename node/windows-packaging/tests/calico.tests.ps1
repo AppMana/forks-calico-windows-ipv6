@@ -25,6 +25,7 @@ BeforeAll {
     $env:VXLAN_VNI = "4096"
     $env:VXLAN_MAC_PREFIX = "0E-2A"
     $env:CALICO_DSR_DISABLE = $null
+    $env:CALICO_HNS_DELETION_LOG = Join-Path ([IO.Path]::GetTempPath()) ("calico-hns-deletions-" + [guid]::NewGuid().ToString('N') + ".log")
 }
 
 Describe 'Completed BGP node readiness' {
@@ -571,7 +572,7 @@ Describe 'Broken bridge cleanup requires successful switch observation' {
         $tokens = $null; $parseErrors = $null
         $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$parseErrors)
         if ($parseErrors.Count) { throw 'calico module parse failed' }
-        foreach ($name in @('Test-IsBrokenCalicoVMSwitch', 'Remove-CalicoHnsNetworkSafely', 'Remove-BrokenCalicoHnsNetwork')) {
+        foreach ($name in @('Test-IsBrokenCalicoVMSwitch', 'Remove-CalicoHnsNetworkSafely', 'Remove-BrokenCalicoHnsNetwork', 'Get-CalicoHnsDeletionLogPath', 'Write-CalicoHnsNetworkDeletionRecord')) {
             $functions = @($ast.FindAll({ param($n)
                 $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name
             }, $true))
@@ -697,6 +698,33 @@ Describe 'Safe HNS network deletion detaches HCN namespace endpoints before dele
         $deleted | Should -Be 0
     }
 
+    It 'records who deleted the network, from where and why, including failed deletions' {
+        $log = Join-Path $TestDrive 'deletions.log'
+        $env:CALICO_HNS_DELETION_LOG = $log
+        try {
+            Remove-CalicoHnsNetworkSafely -NetworkId 'calico-net-1' -NetworkName 'Calico' -NetworkType 'L2Bridge' `
+                -Reason 'management addresses differ' `
+                -ListEndpoints { @() } -DetachEndpoint { } -DeleteNetwork { }
+            { Remove-CalicoHnsNetworkSafely -NetworkId 'calico-net-2' -Reason 'second' `
+                -ListEndpoints { @() } -DetachEndpoint { } -DeleteNetwork { throw 'HNS refused' } } | Should -Throw '*HNS refused*'
+            $records = @(Get-Content $log | ForEach-Object { $_ | ConvertFrom-Json })
+            $records.Count | Should -Be 2
+            $records[0].network | Should -Be 'Calico'
+            $records[0].id | Should -Be 'calico-net-1'
+            $records[0].type | Should -Be 'L2Bridge'
+            $records[0].reason | Should -Be 'management addresses differ'
+            $records[0].pid | Should -Be $PID
+            $records[0].process | Should -Not -BeNullOrEmpty
+            $records[0].codePath | Should -Match 'Remove-CalicoHnsNetworkSafely'
+            $records[0].error | Should -BeNullOrEmpty
+            $records[1].id | Should -Be 'calico-net-2'
+            $records[1].error | Should -Match 'HNS refused'
+            [datetime]::Parse($records[0].time) | Should -BeOfType [datetime]
+        } finally {
+            $env:CALICO_HNS_DELETION_LOG = $null
+        }
+    }
+
     It 'forbids raw Invoke-HNSRequest DELETE networks or hnsdiag delete networks in node-service.ps1 and Remove-BrokenCalicoHnsNetwork' {
         $svcText = Get-Content "$PSScriptRoot/../CalicoWindows/node/node-service.ps1" -Raw
         $svcText | Should -Not -Match 'Invoke-HNSRequest\s+-Method\s+DELETE\s+-Type\s+networks'
@@ -712,6 +740,25 @@ Describe 'Safe HNS network deletion detaches HCN namespace endpoints before dele
         $brokenFn | Should -Not -BeNullOrEmpty
         $brokenFn.Extent.Text | Should -Not -Match 'Invoke-HNSRequest\s+-Method\s+DELETE\s+-Type\s+networks'
         $brokenFn.Extent.Text | Should -Match 'Remove-CalicoHnsNetworkSafely'
+    }
+
+    It 'gives a reason at every production network deletion' {
+        foreach ($file in @("$PSScriptRoot/../CalicoWindows/node/node-service.ps1", "$PSScriptRoot/../CalicoWindows/libs/calico/calico.psm1")) {
+            $tokens = $null; $parseErrors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseInput((Get-Content $file -Raw), [ref]$tokens, [ref]$parseErrors)
+            $calls = @($ast.FindAll({ param($n)
+                $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -in @('Remove-CalicoHnsNetworkSafely', 'Remove-VMSwitch')
+            }, $true))
+            foreach ($call in $calls) {
+                if ($call.GetCommandName() -eq 'Remove-VMSwitch') {
+                    $block = $call.Parent
+                    while ($block -and $block -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]) { $block = $block.Parent }
+                    $block.Extent.Text | Should -Match 'Write-CalicoHnsNetworkDeletionRecord'
+                } else {
+                    $call.Extent.Text | Should -Match '-Reason\s'
+                }
+            }
+        }
     }
 }
 
@@ -1519,6 +1566,9 @@ Describe "Render-CNIConfigTemplate" {
         { $rendered | ConvertFrom-Json } | Should -Not -Throw
         $obj = $rendered | ConvertFrom-Json
         $obj.windows_loopback_DSR | Should -Be $false
+        # containerd discards the plugin's stderr; only a host file keeps
+        # the record of what each ADD did to the HNS network.
+        $obj.log_file_path | Should -Be 'C:\var\log\calico\cni\cni.log'
     }
 
     It "handles a value that itself contains a substring matching another placeholder" {
@@ -3231,11 +3281,19 @@ Describe "node-service backend gating" {
     }
 
     It "watches for the backend's own network type instead of a hard-coded L2Bridge" {
-        $script:svc | Should -Match 'observedNetwork = Select-CalicoHnsNetwork -Networks \(Get-HnsNetwork -ErrorAction SilentlyContinue\)'
+        $script:svc | Should -Match 'networks = Get-HnsNetwork -ErrorAction Stop'
+        $script:svc | Should -Match 'observedNetwork = Select-CalicoHnsNetwork -Networks \$networks'
         $script:svc | Should -Match 'calicoNetStillUp = \[bool\]\$observedNetwork'
         $script:svc | Should -Match 'if \(\$l2bridgeBackend -and \$calicoNetStillUp\) \{[\s\S]*?Test-CalicoBridgeMarkerMatchesNetwork -MarkerPath \$marker -Network \$observedNetwork'
         $script:svc | Should -Not -Match "calicoNetStillUp = \[bool\]\(Get-HnsNetwork[^\n]*L2Bridge"
         $script:svc | Should -Match 'WARNING: Calico " \+ \$calicoNetworkType \+ " network disappeared'
+    }
+
+    It "never treats a failed HNS query as a vanished network or a reason to restart hns" {
+        $script:svc | Should -Match 'cannot observe HNS networks: [\s\S]*?calicoNetStillUp = \$true'
+        $script:svc | Should -Match "haveCalicoNetwork = \[bool\]\(Get-HnsNetwork -ErrorAction Stop"
+        $script:svc | Should -Match 'hnsNames = @\(Get-HnsNetwork -ErrorAction Stop'
+        $script:svc | Should -Not -Match 'Get-HnsNetwork -ErrorAction SilentlyContinue'
     }
 }
 

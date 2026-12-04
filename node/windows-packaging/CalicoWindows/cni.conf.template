@@ -14,6 +14,7 @@
   },
 
   "log_level": "info",
+  "log_file_path": "C:\\var\\log\\calico\\cni\\cni.log",
 
   "windows_loopback_DSR": __DSR_SUPPORT__,
 

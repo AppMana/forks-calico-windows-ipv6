@@ -1405,6 +1405,46 @@ function Remove-CalicoHcnNamespaceEndpoint
     }
 }
 
+# Every HNS network or vSwitch deletion by Calico is appended to one host log
+# shared with calico.exe and calico-node.exe. node-service relays each record
+# to its own log and to a Kubernetes Event.
+function Get-CalicoHnsDeletionLogPath
+{
+    if ($env:CALICO_HNS_DELETION_LOG) { return $env:CALICO_HNS_DELETION_LOG }
+    return 'C:\var\log\calico\hns-network-deletions.log'
+}
+
+function Write-CalicoHnsNetworkDeletionRecord
+{
+    param(
+        [string]$Network,
+        [string]$Id,
+        [string]$Type,
+        [string]$Reason,
+        [string]$ErrorMessage
+    )
+    $codePath = @(Get-PSCallStack | Select-Object -Skip 1 | ForEach-Object { $_.FunctionName + ' (' + $_.Location + ')' }) -join ' <- '
+    $parent = 0
+    try { $parent = [int](Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop).ParentProcessId } catch {}
+    $process = 'powershell'
+    try { $process = (Get-Process -Id $PID -ErrorAction Stop).Path } catch {}
+    $record = [ordered]@{
+        time = [DateTime]::UtcNow.ToString('o'); network = $Network; id = $Id; type = $Type
+        reason = $Reason; codePath = $codePath; process = $process; pid = $PID; ppid = $parent
+    }
+    if ($ErrorMessage) { $record.error = $ErrorMessage }
+    $outcome = if ($ErrorMessage) { 'failed to delete' } else { 'deleted' }
+    Write-Host ("HNS network deletion: " + $process + " (pid " + $PID + ", parent " + $parent + ") " + $outcome + " " +
+        $Network + " " + $Id + " (" + $Type + "): " + $Reason + "; via " + $codePath + $(if ($ErrorMessage) { "; error: " + $ErrorMessage } else { '' }))
+    try {
+        $path = Get-CalicoHnsDeletionLogPath
+        New-Item -ItemType Directory -Force -Path (Split-Path $path -Parent) -ErrorAction Stop | Out-Null
+        [System.IO.File]::AppendAllText($path, (ConvertTo-Json -InputObject $record -Compress) + "`n")
+    } catch {
+        Write-Host ("WARNING: could not record HNS network deletion: " + $_.Exception.Message)
+    }
+}
+
 # Remove-CalicoHnsNetworkSafely detaches all HCN namespace endpoint references
 # belonging to $NetworkId BEFORE deleting the HNS network. Deleting an HNS
 # network directly while endpoints remain attached to pod HCN namespaces causes
@@ -1418,6 +1458,9 @@ function Remove-CalicoHnsNetworkSafely
         [Parameter(Mandatory=$true)]
         [AllowEmptyString()]
         [string]$NetworkId,
+        [string]$NetworkName,
+        [string]$NetworkType,
+        [string]$Reason = 'no reason given',
         [scriptblock]$ListEndpoints,
         [scriptblock]$DetachEndpoint,
         [scriptblock]$DeleteNetwork
@@ -1453,7 +1496,13 @@ function Remove-CalicoHnsNetworkSafely
         }
         & $DetachEndpoint $nsId ([string]$ep.Id)
     }
-    & $DeleteNetwork $NetworkId
+    try {
+        & $DeleteNetwork $NetworkId
+    } catch {
+        Write-CalicoHnsNetworkDeletionRecord -Network $NetworkName -Id $NetworkId -Type $NetworkType -Reason $Reason -ErrorMessage $_.Exception.Message
+        throw
+    }
+    Write-CalicoHnsNetworkDeletionRecord -Network $NetworkName -Id $NetworkId -Type $NetworkType -Reason $Reason
 }
 
 # Remove-BrokenCalicoHnsNetwork wipes the named HNS network when its
@@ -1496,7 +1545,8 @@ function Remove-BrokenCalicoHnsNetwork
     # Detach any attached HCN namespace endpoints before deleting the HNS
     # network so pod namespaces never retain orphaned endpoint GUIDs (0x803b0015).
     try {
-        Remove-CalicoHnsNetworkSafely -NetworkId $hnsNet.Id -ErrorAction Stop
+        Remove-CalicoHnsNetworkSafely -NetworkId $hnsNet.Id -NetworkName $hnsNet.Name -NetworkType $hnsNet.Type -ErrorAction Stop `
+            -Reason ("node-service startup: Hyper-V vSwitch '" + $NetworkName + "' is half-created (" + $(if ($sw) { $sw.SwitchType } else { 'missing' }) + ")")
     } catch {
         Write-Host ("Remove-BrokenCalicoHnsNetwork: WARNING: Remove-CalicoHnsNetworkSafely failed: " + $_.Exception.Message)
         return $false

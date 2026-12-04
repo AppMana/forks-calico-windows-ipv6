@@ -420,10 +420,13 @@ function Inject-HnsMgmtIpHook()
     # only outcome that skips Restart-Service is 'skip'.
     $markerPath = $hookPaths.MarkerPath
     $bootTime = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).LastBootUpTime
-    $haveCalicoNetwork = $false
+    # Restarting hns destroys every HNS network. Only a successful query
+    # showing no Calico bridge permits it; a failed query is not absence.
     try {
-        $haveCalicoNetwork = [bool](Get-HnsNetwork -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'Calico' -and $_.Type -eq 'L2Bridge' })
-    } catch {}
+        $haveCalicoNetwork = [bool](Get-HnsNetwork -ErrorAction Stop | Where-Object { $_.Name -eq 'Calico' -and $_.Type -eq 'L2Bridge' })
+    } catch {
+        throw ("Inject-HnsMgmtIpHook: cannot observe HNS networks; refusing to decide on an hns restart: " + $_.Exception.Message)
+    }
     $currentHnsPid = Get-HnsServicePid
     $markerLine = Get-HnsMgmtIpHookMarkerLine -DesiredV4 $desiredV4 -DesiredV6 $desiredV6 -HnsPid $currentHnsPid
     $decision = Test-HnsMgmtIpHookMarker -MarkerPath $markerPath -BootTime $bootTime -HaveCalicoNetwork $haveCalicoNetwork -DesiredV4 $desiredV4 -DesiredV6 $desiredV6 -CurrentHnsPid $currentHnsPid
@@ -439,6 +442,11 @@ function Inject-HnsMgmtIpHook()
         # that case inject into the current HNS process below.
         try {
             Write-Host "Inject-HnsMgmtIpHook: restarting hns service to evict any stale hook before first L2Bridge"
+            $remaining = @(Get-HnsNetwork -ErrorAction Stop)
+            foreach ($network in $remaining) {
+                Write-CalicoHnsNetworkDeletionRecord -Network $network.Name -Id $network.Id -Type $network.Type `
+                    -Reason 'node-service: hns restart to evict a stale management address hook before the first Calico L2Bridge'
+            }
             Invoke-HnsHookServiceRestart
             $currentHnsPid = Get-HnsServicePid
             $markerLine = Get-HnsMgmtIpHookMarkerLine -DesiredV4 $desiredV4 -DesiredV6 $desiredV6 -HnsPid $currentHnsPid
@@ -902,7 +910,8 @@ function Initialize-L2BridgeBootstrapNetwork()
         Write-Host ("Calico L2Bridge has stale HNS management addresses (current ManagementIP=" + $existingCalico.ManagementIP + ", ManagementIPv6=" + $existingCalico.ManagementIPv6 + "; desired ManagementIP=" + $expectedMgmtV4 + ", ManagementIPv6=" + $expectedMgmtV6 + "); detaching endpoints and deleting so calico-node can rebuild")
         $staleDeleted = $false
         try {
-            Remove-CalicoHnsNetworkSafely -NetworkId $existingCalico.Id -ErrorAction Stop
+            Remove-CalicoHnsNetworkSafely -NetworkId $existingCalico.Id -NetworkName $existingCalico.Name -NetworkType $existingCalico.Type -ErrorAction Stop `
+                -Reason ("node-service startup: HNS ManagementIP " + $existingCalico.ManagementIP + "/" + $existingCalico.ManagementIPv6 + " differs from desired " + $expectedMgmtV4 + "/" + $expectedMgmtV6)
             $staleDeleted = $true
         } catch {
             Write-Host ("WARNING: failed to safely delete stale Calico HNS network before startup: " + $_.Exception.Message)
@@ -973,14 +982,24 @@ function Initialize-L2BridgeBootstrapNetwork()
     # same host is never collected. Test-IsCalicoManagedVMSwitch
     # in calico.psm1 holds the predicate.
     try {
-        $hnsNames = @(Get-HnsNetwork -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+        # A failed HNS query is not proof that no network uses the switch.
+        $hnsNames = @(Get-HnsNetwork -ErrorAction Stop | ForEach-Object { $_.Name })
         Get-VMSwitch -ErrorAction SilentlyContinue |
             Where-Object { $_.SwitchType -eq 'External' -and
                            (Test-IsCalicoManagedVMSwitch -Name $_.Name) -and
                            ($hnsNames -notcontains $_.Name) } |
             ForEach-Object {
                 Write-Host ("Removing orphan Hyper-V vSwitch '" + $_.Name + "' (Calico-managed name, no matching HNS network)")
-                Remove-VMSwitch -Name $_.Name -Force -ErrorAction Stop
+                $switchName = $_.Name
+                try {
+                    Remove-VMSwitch -Name $switchName -Force -ErrorAction Stop
+                } catch {
+                    Write-CalicoHnsNetworkDeletionRecord -Network $switchName -Type 'Hyper-V vSwitch' -ErrorMessage $_.Exception.Message `
+                        -Reason 'node-service bootstrap: orphan Calico-named external vSwitch without an HNS network'
+                    throw
+                }
+                Write-CalicoHnsNetworkDeletionRecord -Network $switchName -Type 'Hyper-V vSwitch' `
+                    -Reason 'node-service bootstrap: orphan Calico-named external vSwitch without an HNS network'
             }
     } catch {
         Write-Host ("WARNING: orphan vSwitch cleanup failed: " + $_.Exception.Message)
@@ -1179,7 +1198,12 @@ function Start-L2BridgeNode()
         Where-Object { $_.Name -eq "External" -and $_.Type -eq "L2Bridge" } |
         ForEach-Object {
             Write-Host ("Removing leftover External L2Bridge " + $_.Id + " (Calico is up)")
-            try { Remove-CalicoHnsNetworkSafely -NetworkId $_.Id -ErrorAction Stop } catch {}
+            try {
+                Remove-CalicoHnsNetworkSafely -NetworkId $_.Id -NetworkName $_.Name -NetworkType $_.Type -ErrorAction Stop `
+                    -Reason 'node-service startup: External bootstrap placeholder is no longer needed once Calico is up'
+            } catch {
+                Write-Host ("WARNING: could not remove leftover External L2Bridge: " + $_.Exception.Message)
+            }
         }
     # HNS network (re)creation by calico-node -startup re-binds the
     # management vEthernet adapter and resets WeakHost to Disabled.
@@ -1440,6 +1464,20 @@ if (-not $env:CONTAINER_SANDBOX_MOUNT_POINT) {
     }
 }
 
+# Every HNS network deletion by calico.exe, calico-node.exe or this service is
+# recorded on the host. Relay new records to this log and, as Kubernetes
+# Events, to the Node; records whose Event cannot be posted yet are retried.
+$script:reportedDeletionLogLength = -1
+function Invoke-HnsDeletionReport()
+{
+    $log = Get-CalicoHnsDeletionLogPath
+    $length = 0
+    if (Test-Path -LiteralPath $log) { $length = (Get-Item -LiteralPath $log).Length }
+    if ($length -eq $script:reportedDeletionLogLength) { return }
+    & .\calico-node.exe component node report-hns-deletions 2>&1 | Out-Host
+    if ($LASTEXITCODE -eq 0) { $script:reportedDeletionLogLength = $length }
+}
+
 # Run the startup script whenever kubelet (re)starts. This makes sure that we refresh our Node annotations if
 # kubelet recreates the Node resource.
 $kubeletPid = -1
@@ -1503,8 +1541,16 @@ while ($True)
         # Calico network is an Overlay, and looking for an L2Bridge there
         # re-ran initialisation every pass against a healthy node.
         $calicoNetStillUp = $false
+        $networks = $null
         try {
-            $observedNetwork = Select-CalicoHnsNetwork -Networks (Get-HnsNetwork -ErrorAction SilentlyContinue)
+            $networks = Get-HnsNetwork -ErrorAction Stop
+        } catch {
+            # A failed query says nothing about the network; keep the node's state.
+            Write-Host ("WARNING: cannot observe HNS networks: " + $_.Exception.Message)
+            $calicoNetStillUp = $true
+        }
+        if ($null -ne $networks) { try {
+            $observedNetwork = Select-CalicoHnsNetwork -Networks $networks
             $calicoNetStillUp = [bool]$observedNetwork
             if ($l2bridgeBackend -and $calicoNetStillUp) {
                 # A CHECK replacement can finish entirely between polls.
@@ -1512,7 +1558,7 @@ while ($True)
                 $marker = Join-Path (Get-CalicoHnsHookPaths).InstallDir 'bridge-epoch.flag'
                 $calicoNetStillUp = Test-CalicoBridgeMarkerMatchesNetwork -MarkerPath $marker -Network $observedNetwork
             }
-        } catch {}
+        } catch {} }
         if (-not $calicoNetStillUp) {
             Write-Host ("WARNING: Calico " + $calicoNetworkType + " network disappeared or binding changed; re-running node initialisation")
             $calicoStartupCompleted = $false
@@ -1520,6 +1566,8 @@ while ($True)
             $kubeletPid = -1
         }
     }
+
+    Invoke-HnsDeletionReport
 
     Start-Sleep 10
 }

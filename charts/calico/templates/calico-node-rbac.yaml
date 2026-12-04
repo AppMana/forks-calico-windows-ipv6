@@ -52,6 +52,12 @@ rules:
       - configmaps
     verbs:
       - get
+  # Windows nodes report each HNS network deletion as an Event on the Node.
+  - apiGroups: [""]
+    resources:
+      - events
+    verbs:
+      - create
   - apiGroups: [""]
     resources:
       - nodes/status
