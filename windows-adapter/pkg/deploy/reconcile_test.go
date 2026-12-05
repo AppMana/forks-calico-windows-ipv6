@@ -123,11 +123,11 @@ func TestApplyRequiresExactApprovalAndDryRunsAllBeforeWrites(t *testing.T) {
 	if err := plan.Apply(context.Background(), client, plan.SHA256(), time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
-	if len(calls) != 6 {
+	if len(calls) != 2*len(targets) {
 		t.Fatalf("calls: %v", calls)
 	}
 	for i, dry := range calls {
-		if dry != (i < 3) {
+		if dry != (i < len(targets)) {
 			t.Fatalf("mutation before all preflight checks: %v", calls)
 		}
 	}

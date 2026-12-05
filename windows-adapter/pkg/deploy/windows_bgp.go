@@ -10,6 +10,7 @@ import (
 	"github.com/distribution/reference"
 	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	rbac "k8s.io/api/rbac/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -139,5 +140,14 @@ func WindowsBGP(o WindowsBGPOptions) ([]runtime.Object, error) {
 		ds.Spec.Template.Spec.Containers = append(ds.Spec.Template.Spec.Containers, container)
 	}
 	ipam := &unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": "crd.projectcalico.org/v1", "kind": "IPAMConfig", "metadata": map[string]interface{}{"name": "default"}, "spec": map[string]interface{}{"strictAffinity": true, "autoAllocateBlocks": true}}}
-	return []runtime.Object{cm, ipam, ds}, nil
+	// The stock k0s calico-node ClusterRole has no events/create; Windows
+	// calico-node posts HNS network deletions and refused host endpoint
+	// replacements as Events on its Node.
+	const eventsRole = "calico-node-windows-events"
+	role := &rbac.ClusterRole{TypeMeta: meta.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRole"}, ObjectMeta: meta.ObjectMeta{Name: eventsRole},
+		Rules: []rbac.PolicyRule{{APIGroups: []string{""}, Resources: []string{"events"}, Verbs: []string{"create"}}}}
+	binding := &rbac.ClusterRoleBinding{TypeMeta: meta.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRoleBinding"}, ObjectMeta: meta.ObjectMeta{Name: eventsRole},
+		RoleRef:  rbac.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: eventsRole},
+		Subjects: []rbac.Subject{{Kind: "ServiceAccount", Name: "calico-node", Namespace: "kube-system"}}}
+	return []runtime.Object{cm, ipam, ds, role, binding}, nil
 }

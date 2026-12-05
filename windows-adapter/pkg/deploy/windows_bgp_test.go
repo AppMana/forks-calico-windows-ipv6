@@ -53,7 +53,7 @@ func TestWindowsBGPOwnsOnlyMissingStockResources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(objects) != 3 {
+	if len(objects) != 5 {
 		t.Fatalf("unexpected resources: %d", len(objects))
 	}
 	cm := objects[0].(*v1.ConfigMap)

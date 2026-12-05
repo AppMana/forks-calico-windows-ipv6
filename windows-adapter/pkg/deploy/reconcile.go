@@ -31,6 +31,8 @@ var targets = []target{
 	{schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}, "kube-system", "calico-windows-config-actual", false},
 	{schema.GroupVersionResource{Group: "crd.projectcalico.org", Version: "v1", Resource: "ipamconfigs"}, "", "default", true},
 	{schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "daemonsets"}, "kube-system", "calico-node-windows", false},
+	{schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterroles"}, "", "calico-node-windows-events", false},
+	{schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterrolebindings"}, "", "calico-node-windows-events", false},
 }
 
 // Plan has an immutable, reviewable desired state. It does not contain secrets,
