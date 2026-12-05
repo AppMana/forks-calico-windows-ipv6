@@ -308,27 +308,30 @@ func hostEndpointTestNetwork() *HNSNetworkInfo {
 // right address and network that has no host vNIC. Reusing it without
 // attaching means no interface ever carries the management IP.
 func TestCreateAndAttachHostEP_ExistingCreatedButUnattached_IsAttached(t *testing.T) {
-	mock := newMockHNSEndpointAPI()
-	mock.endpoints["Calico_ep"] = &HNSEndpointInfo{
-		Id:             "existing-ep-id",
-		Name:           "Calico_ep",
-		IPAddress:      net.ParseIP("10.3.16.2"),
-		VirtualNetwork: "NET-1",
-		State:          1,
-	}
+	// 1 is Created (never attached); 4 is Detached.
+	for _, state := range []uint16{1, 4} {
+		mock := newMockHNSEndpointAPI()
+		mock.endpoints["Calico_ep"] = &HNSEndpointInfo{
+			Id:             "existing-ep-id",
+			Name:           "Calico_ep",
+			IPAddress:      net.ParseIP("10.3.16.2"),
+			VirtualNetwork: "NET-1",
+			State:          state,
+		}
 
-	ep, err := createAndAttachHostEPWithAPI("Calico_ep", hostEndpointTestNetwork(), mustParseCIDR("10.3.16.0/26"), testLogger(), mock)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if ep == nil || ep.Id != "existing-ep-id" {
-		t.Fatalf("expected the existing endpoint to be reused, got %+v", ep)
-	}
-	if mock.attachCalls != 1 {
-		t.Errorf("expected 1 attach call for an unattached endpoint, got %d", mock.attachCalls)
-	}
-	if mock.createCalls != 0 || mock.deleteCalls != 0 {
-		t.Errorf("expected no recreate, got %d creates and %d deletes", mock.createCalls, mock.deleteCalls)
+		ep, err := createAndAttachHostEPWithAPI("Calico_ep", hostEndpointTestNetwork(), mustParseCIDR("10.3.16.0/26"), testLogger(), mock)
+		if err != nil {
+			t.Fatalf("state %d: unexpected error: %v", state, err)
+		}
+		if ep == nil || ep.Id != "existing-ep-id" {
+			t.Fatalf("state %d: expected the existing endpoint to be reused, got %+v", state, ep)
+		}
+		if mock.attachCalls != 1 {
+			t.Errorf("state %d: expected 1 attach call for an unattached endpoint, got %d", state, mock.attachCalls)
+		}
+		if mock.createCalls != 0 || mock.deleteCalls != 0 {
+			t.Errorf("state %d: expected no recreate, got %d creates and %d deletes", state, mock.createCalls, mock.deleteCalls)
+		}
 	}
 }
 
