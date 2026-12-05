@@ -2854,7 +2854,36 @@ func (c ipamClient) ensureBlock(ctx context.Context, rsvdAttr *HostReservedAttr,
 
 	blockCIDR := model.IPNetFromPrefix(b.Key.(model.BlockKey).CIDR)
 	logCtx.Infof("Host's block '%s' ", blockCIDR.String())
+	if err := c.ensureBlockHostReserved(ctx, b, rsvdAttr, config); err != nil {
+		logCtx.WithError(err).Error("Failed to reserve host addresses in the host's block")
+		return nil, err
+	}
 	return &blockCIDR, nil
+}
+
+// ensureBlockHostReserved makes the block EnsureBlock returns hold the host
+// reserved addresses. A block claimed by a pod network allocation without
+// them (or from before they were requested) would otherwise be handed to the
+// caller, a Windows HNS network, without the reservation that keeps libcalico
+// and kube-controllers from releasing it once its pods are gone.
+func (c ipamClient) ensureBlockHostReserved(ctx context.Context, b *model.KVPair, rsvdAttr *HostReservedAttr, config *IPAMConfig) error {
+	for range datastoreRetries {
+		block := blockFromBackend(config, b.Value.(*model.AllocationBlock))
+		changed, err := block.ensureHostReserved(rsvdAttr)
+		if err != nil || !changed {
+			return err
+		}
+		if _, err = c.blockReaderWriter.updateBlock(ctx, b); err == nil {
+			return nil
+		} else if _, ok := err.(cerrors.ErrorResourceUpdateConflict); !ok {
+			return err
+		}
+		log.WithField("block", block.CIDR.String()).Debug("Conflict reserving host addresses, re-reading the block")
+		if b, err = c.blockReaderWriter.queryBlock(ctx, block.CIDR, ""); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("max retries hit reserving host addresses in the host's block")
 }
 
 func (c ipamClient) getReservedIPs(ctx context.Context) (addrFilter, error) {

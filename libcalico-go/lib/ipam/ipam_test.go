@@ -3865,6 +3865,105 @@ var _ = testutils.E2eDatastoreDescribe("IPAM tests", testutils.DatastoreAll, fun
 		})
 	})
 
+	Describe("IPAM EnsureBlock on a host's existing block without the Windows reservation", func() {
+		host := "host-windows"
+		pool := cnet.MustParseNetwork("10.0.0.0/24")
+		var blockCIDR cnet.IPNet
+
+		readBlock := func() *model.AllocationBlock {
+			kvp, err := bc.Get(context.Background(), model.BlockKey{CIDR: model.PrefixFromIPNet(blockCIDR)}, "")
+			Expect(err).NotTo(HaveOccurred())
+			return kvp.Value.(*model.AllocationBlock)
+		}
+		reservedOrdinals := func(b *model.AllocationBlock) []int {
+			ords := []int{}
+			for o, idx := range b.Allocations {
+				if idx != nil && b.Attributes[*idx].HandleID != nil && *b.Attributes[*idx].HandleID == WindowsReservedHandle {
+					ords = append(ords, o)
+				}
+			}
+			return ords
+		}
+		// Claim the host's block the way a pod network allocation without
+		// host reserved addresses does, leaving the block without the
+		// Windows reservation.
+		claimWithoutReservation := func(num int) []cnet.IPNet {
+			handle := "k8s-pod-network.existing"
+			v4, _, err := ic.AutoAssign(context.Background(), AutoAssignArgs{
+				Num4:        num,
+				Hostname:    host,
+				HandleID:    &handle,
+				IntendedUse: v3.IPPoolAllowedUseWorkload,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(v4.IPs).To(HaveLen(num))
+			_, n, err := cnet.ParseCIDR(v4.IPs[0].IP.String() + "/26")
+			Expect(err).NotTo(HaveOccurred())
+			blockCIDR = *n
+			Expect(reservedOrdinals(readBlock())).To(BeEmpty())
+			return v4.IPs
+		}
+
+		BeforeEach(func() {
+			Expect(bc.Clean()).To(Succeed())
+			deleteAllPools()
+			applyNode(bc, kc, host, nil)
+			applyPool(pool.String(), true, "")
+		})
+
+		It("adds the reservation to the block it returns and keeps the block's pods", func() {
+			claimed := claimWithoutReservation(4)
+			for _, ip := range claimed[:3] {
+				_, _, err := ic.ReleaseIPs(context.Background(), ReleaseOptions{Address: ip.IP.String()})
+				Expect(err).NotTo(HaveOccurred())
+			}
+			pods := claimed[3:]
+			Expect(reservedOrdinals(readBlock())).To(BeEmpty())
+			v4, _, err := ic.EnsureBlock(context.Background(), BlockArgs{
+				Hostname:              host,
+				HostReservedAttrIPv4s: rsvdAttrWindows,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(v4.String()).To(Equal(blockCIDR.String()))
+			b := readBlock()
+			Expect(reservedOrdinals(b)).To(Equal([]int{0, 1, 2, 63}))
+			Expect(allocationBlock{b}.empty()).To(BeFalse())
+			owner, err := ic.GetAssignmentAttributes(context.Background(), cnet.IP{IP: pods[0].IP})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(owner).NotTo(BeNil())
+
+			// Releasing the pod leaves a block that holds only the
+			// reservation, which libcalico treats as empty, but the
+			// reservation itself stays.
+			_, _, err = ic.ReleaseIPs(context.Background(), ReleaseOptions{Address: pods[0].IP.String()})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(reservedOrdinals(readBlock())).To(Equal([]int{0, 1, 2, 63}))
+
+			// A second EnsureBlock finds nothing to change.
+			before := readBlock().SequenceNumber
+			_, _, err = ic.EnsureBlock(context.Background(), BlockArgs{
+				Hostname:              host,
+				HostReservedAttrIPv4s: rsvdAttrWindows,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(readBlock().SequenceNumber).To(Equal(before))
+		})
+
+		It("refuses, leaving the block unchanged, when pods hold the reserved addresses", func() {
+			claimWithoutReservation(3)
+			before := readBlock()
+			_, _, err := ic.EnsureBlock(context.Background(), BlockArgs{
+				Hostname:              host,
+				HostReservedAttrIPv4s: rsvdAttrWindows,
+			})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("k8s-pod-network.existing"))
+			after := readBlock()
+			Expect(after.Allocations).To(Equal(before.Allocations))
+			Expect(after.SequenceNumber).To(Equal(before.SequenceNumber))
+		})
+	})
+
 	Describe("IPAM EnsureBlock from different pools - multi", func() {
 		host := "host-a"
 		pool1 := cnet.MustParseNetwork("10.0.0.0/24")

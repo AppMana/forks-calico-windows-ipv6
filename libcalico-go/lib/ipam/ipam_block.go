@@ -102,6 +102,75 @@ func newBlock(cidr cnet.IPNet, rsvdAttr *HostReservedAttr) allocationBlock {
 	return allocationBlock{&b}
 }
 
+// ensureHostReserved makes an existing block hold the host reserved addresses
+// that newBlock reserves at creation, so that a block claimed for a Windows
+// HNS network keeps its reservation even when it was created without one (the
+// reservation is what keeps an otherwise empty block from being released while
+// HNS still uses its subnet). Free reserved addresses are allocated to the
+// existing reserved attribute, or to a new one. It refuses, changing nothing,
+// when a reserved address is held by another handle. It reports whether the
+// block changed.
+func (b *allocationBlock) ensureHostReserved(rsvdAttr *HostReservedAttr) (bool, error) {
+	if rsvdAttr == nil {
+		return false, nil
+	}
+	numAddresses := b.NumAddresses()
+	if rsvdAttr.StartOfBlock+rsvdAttr.EndOfBlock >= numAddresses {
+		return false, fmt.Errorf("block %s is too small to reserve %d addresses", b.CIDR.String(), rsvdAttr.StartOfBlock+rsvdAttr.EndOfBlock)
+	}
+	ordinals := make([]int, 0, rsvdAttr.StartOfBlock+rsvdAttr.EndOfBlock)
+	for i := 0; i < rsvdAttr.StartOfBlock; i++ {
+		ordinals = append(ordinals, i)
+	}
+	for i := rsvdAttr.EndOfBlock; i >= 1; i-- {
+		ordinals = append(ordinals, numAddresses-i)
+	}
+
+	reservedIndex := -1
+	for i, attr := range b.Attributes {
+		if attr.HandleID != nil && strings.ToLower(*attr.HandleID) == strings.ToLower(rsvdAttr.Handle) {
+			reservedIndex = i
+			break
+		}
+	}
+
+	var missing []int
+	for _, o := range ordinals {
+		idx := b.Allocations[o]
+		if idx == nil {
+			missing = append(missing, o)
+			continue
+		}
+		if *idx == reservedIndex {
+			continue
+		}
+		holder := "<no handle>"
+		if h := b.Attributes[*idx].HandleID; h != nil {
+			holder = *h
+		}
+		return false, fmt.Errorf("block %s: reserved address %s is allocated to %s", b.CIDR.String(), b.OrdinalToIP(o).String(), holder)
+	}
+	if len(missing) == 0 {
+		return false, nil
+	}
+
+	if reservedIndex < 0 {
+		handleID := rsvdAttr.Handle
+		b.Attributes = append(b.Attributes, model.AllocationAttribute{
+			HandleID:         &handleID,
+			ActiveOwnerAttrs: map[string]string{"note": rsvdAttr.Note},
+		})
+		reservedIndex = len(b.Attributes) - 1
+	}
+	for _, o := range missing {
+		idx := reservedIndex
+		b.Allocations[o] = &idx
+	}
+	b.Unallocated = slices.DeleteFunc(b.Unallocated, func(o int) bool { return slices.Contains(missing, o) })
+	log.WithFields(log.Fields{"block": b.CIDR.String(), "ordinals": missing}).Info("Reserved host addresses in an existing block")
+	return true, nil
+}
+
 func (b *allocationBlock) autoAssign(num int, handleID *string, affinityCfg AffinityConfig, attrs map[string]string, affinityCheck bool, reservations addrFilter) ([]cnet.IPNet, error) {
 	// Determine if we need to check for affinity.
 	if affinityCheck && b.Affinity != nil && !affinityMatches(affinityCfg, b.AllocationBlock) {
