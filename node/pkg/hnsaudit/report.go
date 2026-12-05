@@ -151,3 +151,11 @@ func ReportHostEndpointRefusal(ctx context.Context, client kubernetes.Interface,
 	}
 	return nil
 }
+
+// ReportAll relays the deletion records and the host endpoint refusal.
+func ReportAll(ctx context.Context, client kubernetes.Interface, nodeName, statePath string) error {
+	if err := Report(ctx, client, nodeName, statePath); err != nil {
+		return err
+	}
+	return ReportHostEndpointRefusal(ctx, client, nodeName)
+}

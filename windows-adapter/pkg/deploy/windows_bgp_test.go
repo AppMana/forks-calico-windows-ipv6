@@ -2,11 +2,13 @@ package deploy
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
 	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	rbac "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -189,5 +191,38 @@ func TestImagePullPolicyIsPortableAndExplicitlyOffline(t *testing.T) {
 	}
 	if objects[2].(*apps.DaemonSet).Spec.Template.Spec.Containers[0].ImagePullPolicy != v1.PullNever {
 		t.Fatal("offline image must be preloaded")
+	}
+}
+
+// calico-node on Windows posts HNS network deletions and refused host endpoint
+// replacements as Events; the stock k0s calico-node ClusterRole does not allow
+// creating Events.
+func TestWindowsBGPGrantsCalicoNodeTheEventsItPosts(t *testing.T) {
+	objects, err := WindowsBGP(options())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var role *rbac.ClusterRole
+	var binding *rbac.ClusterRoleBinding
+	for _, object := range objects {
+		switch o := object.(type) {
+		case *rbac.ClusterRole:
+			role = o
+		case *rbac.ClusterRoleBinding:
+			binding = o
+		}
+	}
+	if role == nil || binding == nil {
+		t.Fatal("no ClusterRole and ClusterRoleBinding for the Events calico-node posts")
+	}
+	if len(role.Rules) != 1 || !reflect.DeepEqual(role.Rules[0], rbac.PolicyRule{APIGroups: []string{""}, Resources: []string{"events"}, Verbs: []string{"create"}}) {
+		t.Fatalf("calico-node needs exactly events/create, got %+v", role.Rules)
+	}
+	if binding.RoleRef != (rbac.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: role.Name}) ||
+		!reflect.DeepEqual(binding.Subjects, []rbac.Subject{{Kind: "ServiceAccount", Name: "calico-node", Namespace: "kube-system"}}) {
+		t.Fatalf("binding must grant the role to kube-system/calico-node, got %+v %+v", binding.RoleRef, binding.Subjects)
+	}
+	if role.Name == "calico-node" || binding.Name == "calico-node" {
+		t.Fatal("would fight the k0s-owned calico-node RBAC")
 	}
 }

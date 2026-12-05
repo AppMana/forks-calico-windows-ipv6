@@ -209,11 +209,8 @@ func newReportHNSDeletionsCommand() *cobra.Command {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			nodeName := utils.DetermineNodeName()
-			if err := hnsaudit.Report(ctx, clientset, nodeName, statePath); err != nil {
-				logrus.WithError(err).Fatal("Failed to report HNS network deletions")
-			}
-			if err := hnsaudit.ReportHostEndpointRefusal(ctx, clientset, nodeName); err != nil {
-				logrus.WithError(err).Fatal("Failed to report the host endpoint refusal")
+			if err := hnsaudit.ReportAll(ctx, clientset, nodeName, statePath); err != nil {
+				logrus.WithError(err).Fatal("Failed to report HNS network deletions or the host endpoint refusal")
 			}
 		},
 	}
