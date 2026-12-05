@@ -194,7 +194,7 @@ func newReportHNSDeletionsCommand() *cobra.Command {
 	var statePath string
 	cmd := &cobra.Command{
 		Use:   "report-hns-deletions",
-		Short: "Report the host's recorded HNS network deletions as Kubernetes Events",
+		Short: "Report the host's recorded HNS network deletions and host endpoint refusal as Kubernetes Events",
 		Run: func(cmd *cobra.Command, args []string) {
 			logrus.SetFormatter(&logrusr.Formatter{Component: "report-hns-deletions"})
 			config, err := winutils.BuildConfigFromFlags("", os.Getenv("KUBECONFIG"))
@@ -208,8 +208,12 @@ func newReportHNSDeletionsCommand() *cobra.Command {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
-			if err := hnsaudit.Report(ctx, clientset, utils.DetermineNodeName(), statePath); err != nil {
+			nodeName := utils.DetermineNodeName()
+			if err := hnsaudit.Report(ctx, clientset, nodeName, statePath); err != nil {
 				logrus.WithError(err).Fatal("Failed to report HNS network deletions")
+			}
+			if err := hnsaudit.ReportHostEndpointRefusal(ctx, clientset, nodeName); err != nil {
+				logrus.WithError(err).Fatal("Failed to report the host endpoint refusal")
 			}
 		},
 	}

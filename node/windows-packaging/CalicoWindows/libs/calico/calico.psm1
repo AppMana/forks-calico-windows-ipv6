@@ -1002,6 +1002,39 @@ function Test-CalicoBGPNodeReadyState
     }
 }
 
+# A refused replacement of the HNS host endpoint (Calico_ep) is recorded here by
+# calico.exe or calico-node.exe. While it exists the node is not ready, and
+# node-service relays it to a Node Warning Event, so the node is drained and
+# recovered deliberately. An attached host endpoint removes it.
+function Get-CalicoHostEndpointRefusalPath
+{
+    if ($env:CALICO_HOST_ENDPOINT_REFUSAL) { return $env:CALICO_HOST_ENDPOINT_REFUSAL }
+    return 'C:\var\lib\calico\host-endpoint-replacement-refused.json'
+}
+
+# Files whose presence means node initialization is incomplete or degraded.
+function Get-CalicoNodeReadinessPendingPaths
+{
+    return @(
+        'C:\var\lib\calico\management-routes-pending.json',
+        'C:\var\lib\calico\cni-management-routes-pending.json',
+        (Get-CalicoHostEndpointRefusalPath)
+    )
+}
+
+# Changes whenever there is something new for report-hns-deletions to relay:
+# the deletion log grew or a host endpoint refusal was recorded or cleared.
+function Get-CalicoHnsReportTrigger
+{
+    $log = Get-CalicoHnsDeletionLogPath
+    $length = 0
+    if (Test-Path -LiteralPath $log) { $length = (Get-Item -LiteralPath $log).Length }
+    $refusal = Get-CalicoHostEndpointRefusalPath
+    $refused = 'none'
+    if (Test-Path -LiteralPath $refusal) { $refused = (Get-Item -LiteralPath $refusal).LastWriteTimeUtc.Ticks.ToString() }
+    return ([string]$length + '|' + $refused)
+}
+
 # Felix's health listener can start before native node initialization finishes.
 # Observe the existing completed bridge/RRAS marker; never repair from a probe.
 function Test-CalicoBGPNodeReady
@@ -1014,7 +1047,7 @@ function Test-CalicoBGPNodeReady
             Addresses = @(Get-NetIPAddress -ErrorAction Stop)
             BootTime = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
             MarkerPath = $marker
-            PendingPaths = @('C:\var\lib\calico\management-routes-pending.json', 'C:\var\lib\calico\cni-management-routes-pending.json')
+            PendingPaths = @(Get-CalicoNodeReadinessPendingPaths)
             RoutingRunning = ((Get-Service -Name RemoteAccess -ErrorAction Stop).Status -eq 'Running')
             IPv6 = ($env:FELIX_IPV6SUPPORT -eq 'true')
             StartupCompleted = (Test-CalicoNodeStartupReady)

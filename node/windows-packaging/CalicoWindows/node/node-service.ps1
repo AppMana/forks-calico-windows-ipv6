@@ -1524,17 +1524,16 @@ if (-not $env:CONTAINER_SANDBOX_MOUNT_POINT) {
 }
 
 # Every HNS network deletion by calico.exe, calico-node.exe or this service is
-# recorded on the host. Relay new records to this log and, as Kubernetes
-# Events, to the Node; records whose Event cannot be posted yet are retried.
-$script:reportedDeletionLogLength = -1
+# recorded on the host, as is a refused host endpoint replacement. Relay new
+# records to this log and, as Kubernetes Events, to the Node; records whose
+# Event cannot be posted yet are retried.
+$script:reportedHnsTrigger = $null
 function Invoke-HnsDeletionReport()
 {
-    $log = Get-CalicoHnsDeletionLogPath
-    $length = 0
-    if (Test-Path -LiteralPath $log) { $length = (Get-Item -LiteralPath $log).Length }
-    if ($length -eq $script:reportedDeletionLogLength) { return }
+    $trigger = Get-CalicoHnsReportTrigger
+    if ($trigger -eq $script:reportedHnsTrigger) { return }
     & .\calico-node.exe component node report-hns-deletions 2>&1 | Out-Host
-    if ($LASTEXITCODE -eq 0) { $script:reportedDeletionLogLength = $length }
+    if ($LASTEXITCODE -eq 0) { $script:reportedHnsTrigger = $trigger }
 }
 
 # Run the startup script whenever kubelet (re)starts. This makes sure that we refresh our Node annotations if
@@ -1563,6 +1562,9 @@ while ($True)
                 }
 
                 Write-Host "Calico node initialisation failed, will retry..."
+                # A refused host endpoint replacement fails startup on every
+                # attempt; relay it while retrying rather than only after.
+                Invoke-HnsDeletionReport
                 Start-Sleep 1
             }
         }

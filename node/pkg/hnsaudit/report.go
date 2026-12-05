@@ -113,5 +113,41 @@ func writeOffset(path string, offset int64) error {
 // any, as a Warning Event on the Node. The Event is named by the record, so
 // repeated calls report one refusal once.
 func ReportHostEndpointRefusal(ctx context.Context, client kubernetes.Interface, nodeName string) error {
+	record, err := winutils.ReadHostEndpointRefusal()
+	if err != nil || record == nil {
+		return err
+	}
+	message := record.Message()
+	logrus.Error("Host endpoint replacement refused: " + message)
+	if len(message) > maxEventMessage {
+		message = message[:maxEventMessage]
+	}
+	when := metav1.NewTime(record.Time)
+	sum := sha256.Sum256([]byte(record.Time.Format(time.RFC3339Nano) + "\x00" + record.ID + "\x00" + record.Reason))
+	event := &corev1.Event{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      fmt.Sprintf("%s.host-endpoint-replacement-refused.%x", nodeName, sum[:8]),
+			Namespace: metav1.NamespaceDefault,
+		},
+		InvolvedObject: corev1.ObjectReference{
+			APIVersion: "v1",
+			Kind:       "Node",
+			Name:       nodeName,
+			UID:        types.UID(nodeName),
+		},
+		Reason:              "HostEndpointReplacementRefused",
+		Message:             message,
+		Type:                corev1.EventTypeWarning,
+		Source:              corev1.EventSource{Component: "calico-node", Host: nodeName},
+		FirstTimestamp:      when,
+		LastTimestamp:       when,
+		Count:               1,
+		ReportingController: "projectcalico.org/calico-node",
+		ReportingInstance:   nodeName,
+	}
+	_, err = client.CoreV1().Events(metav1.NamespaceDefault).Create(ctx, event, metav1.CreateOptions{})
+	if err != nil && !kerrors.IsAlreadyExists(err) {
+		return fmt.Errorf("report host endpoint refusal: %w", err)
+	}
 	return nil
 }
