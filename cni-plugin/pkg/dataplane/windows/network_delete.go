@@ -129,3 +129,30 @@ func cleanUpNamespaceEndpoints(endpointName, namespaceID, networkName string, ap
 	}
 	return nil
 }
+
+type namespaceReferenceAPI interface {
+	removeNamespaceEndpoint(namespaceID, endpointID string) error
+	namespaceEndpointIDs(namespaceID string) ([]string, error)
+	isNotFound(err error) bool
+}
+
+// detachFromNamespace removes an endpoint's reference from an HCN namespace and
+// verifies that the namespace no longer lists it.
+func detachFromNamespace(namespaceID, endpointID string, api namespaceReferenceAPI) error {
+	if err := api.removeNamespaceEndpoint(namespaceID, endpointID); err != nil {
+		return err
+	}
+	ids, err := api.namespaceEndpointIDs(namespaceID)
+	if api.isNotFound(err) {
+		return nil // The runtime concurrently removed the entire namespace.
+	}
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if strings.EqualFold(id, endpointID) {
+			return fmt.Errorf("endpoint %s remains in namespace %s after detach", endpointID, namespaceID)
+		}
+	}
+	return nil
+}

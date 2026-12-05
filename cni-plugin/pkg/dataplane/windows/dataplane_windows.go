@@ -579,22 +579,21 @@ func (realNetworkDeletion) endpoints(networkID string) ([]networkDeletionEndpoin
 }
 
 func (realNetworkDeletion) detach(namespaceID, endpointID string) error {
-	if err := hcn.RemoveNamespaceEndpoint(namespaceID, endpointID); err != nil {
-		return err
-	}
-	ids, err := hcn.GetNamespaceEndpointIds(namespaceID)
-	if hcn.IsNotFoundError(err) {
-		return nil // The runtime concurrently removed the entire namespace.
-	}
-	if err != nil {
-		return err
-	}
-	for _, id := range ids {
-		if strings.EqualFold(id, endpointID) {
-			return fmt.Errorf("endpoint %s remains in namespace %s after detach", endpointID, namespaceID)
-		}
-	}
-	return nil
+	return detachFromNamespace(namespaceID, endpointID, realNamespaceReferences{})
+}
+
+type realNamespaceReferences struct{}
+
+func (realNamespaceReferences) removeNamespaceEndpoint(namespaceID, endpointID string) error {
+	return hcn.RemoveNamespaceEndpoint(namespaceID, endpointID)
+}
+
+func (realNamespaceReferences) namespaceEndpointIDs(namespaceID string) ([]string, error) {
+	return hcn.GetNamespaceEndpointIds(namespaceID)
+}
+
+func (realNamespaceReferences) isNotFound(err error) bool {
+	return hcn.IsNotFoundError(err)
 }
 
 func (realNetworkDeletion) deleteNetwork(networkID string) error {

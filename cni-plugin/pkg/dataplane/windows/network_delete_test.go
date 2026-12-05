@@ -201,3 +201,83 @@ func TestCleanUpNamespaceEndpointsDetachesResidualAndPropagatesErrors(t *testing
 		})
 	}
 }
+
+// namespaceReferenceMock models HCN namespace membership. A namespace absent
+// from members does not exist: HCN namespaces do not survive a reboot or the
+// runtime's teardown, while the endpoints that referenced them do.
+type namespaceReferenceMock struct {
+	members   map[string][]string
+	removeErr error
+	listErr   error
+}
+
+var (
+	errElementNotFound   = errors.New("hcnOpenNamespace failed in Win32: Element not found. (0x490)")
+	errNamespaceNotFound = errors.New("namespace not found")
+)
+
+func (m *namespaceReferenceMock) removeNamespaceEndpoint(ns, ep string) error {
+	if m.removeErr != nil {
+		return m.removeErr
+	}
+	ids, ok := m.members[ns]
+	if !ok {
+		return errElementNotFound
+	}
+	var kept []string
+	for _, id := range ids {
+		if id != ep {
+			kept = append(kept, id)
+		}
+	}
+	m.members[ns] = kept
+	return nil
+}
+
+func (m *namespaceReferenceMock) namespaceEndpointIDs(ns string) ([]string, error) {
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
+	ids, ok := m.members[ns]
+	if !ok {
+		return nil, errNamespaceNotFound
+	}
+	return ids, nil
+}
+
+func (m *namespaceReferenceMock) isNotFound(err error) bool {
+	return errors.Is(err, errElementNotFound) || errors.Is(err, errNamespaceNotFound)
+}
+
+func TestDetachFromNamespaceThatNoLongerExistsSucceeds(t *testing.T) {
+	m := &namespaceReferenceMock{members: map[string][]string{}}
+	if err := detachFromNamespace("gone-ns", "pod-ep", m); err != nil {
+		t.Fatalf("an endpoint whose namespace is gone holds no reference; DEL must proceed: %v", err)
+	}
+}
+
+func TestDetachFromNamespaceVerifiesRemoval(t *testing.T) {
+	m := &namespaceReferenceMock{members: map[string][]string{"ns": {"pod-ep", "other"}}}
+	if err := detachFromNamespace("ns", "pod-ep", m); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.members["ns"]; len(got) != 1 || got[0] != "other" {
+		t.Fatalf("detach removed the wrong references: %v", got)
+	}
+}
+
+func TestDetachFromNamespaceFailsClosed(t *testing.T) {
+	boom := errors.New("native failure")
+	// A not-found from the remove call is accepted only if the namespace no
+	// longer lists the endpoint.
+	stuck := &namespaceReferenceMock{members: map[string][]string{"ns": {"pod-ep"}}, removeErr: errElementNotFound}
+	if err := detachFromNamespace("ns", "pod-ep", stuck); err == nil {
+		t.Fatal("endpoint still referenced by an existing namespace was reported detached")
+	}
+	if err := detachFromNamespace("ns", "pod-ep", &namespaceReferenceMock{members: map[string][]string{"ns": {"pod-ep"}}, removeErr: boom}); !errors.Is(err, boom) {
+		t.Fatalf("native remove failure must propagate, got %v", err)
+	}
+	if err := detachFromNamespace("ns", "pod-ep", &namespaceReferenceMock{members: map[string][]string{"ns": {"pod-ep"}}, listErr: boom}); !errors.Is(err, boom) {
+		t.Fatalf("verification failure must propagate, got %v", err)
+	}
+}
