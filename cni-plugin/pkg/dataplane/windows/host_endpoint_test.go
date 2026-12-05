@@ -16,10 +16,14 @@ package windows
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/projectcalico/calico/libcalico-go/lib/winutils"
 )
 
 // mockHNSEndpointAPI simulates HNS endpoint operations for testing.
@@ -31,6 +35,10 @@ type mockHNSEndpointAPI struct {
 	lastCreateJSON string
 	// attachErrors fail the next HostAttach calls in order.
 	attachErrors []error
+	// local holds pod endpoints by network; namespaces lists live namespaces.
+	local      map[string][]*HNSEndpointInfo
+	namespaces map[string]bool
+	listErr    error
 }
 
 func newMockHNSEndpointAPI() *mockHNSEndpointAPI {
@@ -66,6 +74,28 @@ func (m *mockHNSEndpointAPI) Create(jsonRequest string) (*HNSEndpointInfo, error
 	}
 	m.endpoints[ep.Name] = ep
 	return ep, nil
+}
+
+func (m *mockHNSEndpointAPI) LocalEndpoints(networkID string) ([]*HNSEndpointInfo, error) {
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
+	var out []*HNSEndpointInfo
+	for _, ep := range m.endpoints {
+		if strings.EqualFold(ep.VirtualNetwork, networkID) {
+			out = append(out, ep)
+		}
+	}
+	for network, eps := range m.local {
+		if strings.EqualFold(network, networkID) {
+			out = append(out, eps...)
+		}
+	}
+	return out, nil
+}
+
+func (m *mockHNSEndpointAPI) NamespaceExists(namespaceID string) (bool, error) {
+	return m.namespaces[namespaceID], nil
 }
 
 func (m *mockHNSEndpointAPI) HostAttach(endpoint *HNSEndpointInfo, compartmentID uint16) error {
@@ -390,5 +420,154 @@ func TestCreateAndAttachHostEP_NewEndpointAttachFailure_Fails(t *testing.T) {
 	}
 	if mock.createCalls != 1 || mock.attachCalls != 1 {
 		t.Errorf("expected 1 create and 1 attach, got %d and %d", mock.createCalls, mock.attachCalls)
+	}
+}
+
+func useTempHostEndpointRefusal(t *testing.T) {
+	t.Helper()
+	old := winutils.HostEndpointRefusalPath
+	winutils.HostEndpointRefusalPath = filepath.Join(t.TempDir(), "host-endpoint-replacement-refused.json")
+	t.Cleanup(func() { winutils.HostEndpointRefusalPath = old })
+}
+
+func readHostEndpointRefusal(t *testing.T) *winutils.HostEndpointRefusal {
+	t.Helper()
+	r, err := winutils.ReadHostEndpointRefusal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// livePodMock has a host endpoint plus one pod endpoint whose namespace exists
+// (a running pod) and one whose namespace is gone (a sandbox that did not
+// survive a reboot or teardown).
+func livePodMock(hostEP *HNSEndpointInfo, livePods bool) *mockHNSEndpointAPI {
+	mock := newMockHNSEndpointAPI()
+	mock.endpoints[hostEP.Name] = hostEP
+	mock.local = map[string][]*HNSEndpointInfo{
+		hostEP.VirtualNetwork: {{Id: "dead-pod-ep", Name: "dead_Calico", VirtualNetwork: hostEP.VirtualNetwork, State: 3, NamespaceID: "gone-ns"}},
+	}
+	mock.namespaces = map[string]bool{}
+	if livePods {
+		mock.local[hostEP.VirtualNetwork] = append(mock.local[hostEP.VirtualNetwork],
+			&HNSEndpointInfo{Id: "live-pod-ep", Name: "live_Calico", VirtualNetwork: hostEP.VirtualNetwork, State: 3, NamespaceID: "live-ns"})
+		mock.namespaces["live-ns"] = true
+	}
+	return mock
+}
+
+// Replacing the attached host endpoint under running pods leaves their host
+// neighbor stuck and only a new sandbox recovers them. A wrong address on the
+// same network must be refused, recorded and surfaced instead.
+func TestCreateAndAttachHostEP_StaleIPOnSameNetworkWithLivePods_Refused(t *testing.T) {
+	useTempHostEndpointRefusal(t)
+	mock := livePodMock(&HNSEndpointInfo{Id: "host-ep", Name: "Calico_ep", IPAddress: net.ParseIP("10.3.16.66"), VirtualNetwork: "net-1", State: 2}, true)
+
+	_, err := createAndAttachHostEPWithAPI("Calico_ep", hostEndpointTestNetwork(), mustParseCIDR("10.3.16.0/26"), testLogger(), mock)
+	var refused *HostEndpointReplacementRefusedError
+	if !errors.As(err, &refused) {
+		t.Fatalf("expected a refusal, got %v", err)
+	}
+	if mock.deleteCalls != 0 || mock.createCalls != 0 {
+		t.Fatalf("live pods' host endpoint was replaced: %d deletes, %d creates", mock.deleteCalls, mock.createCalls)
+	}
+	if len(refused.LiveEndpoints) != 1 || refused.LiveEndpoints[0] != "live_Calico" {
+		t.Fatalf("only pods attached to live namespaces count, got %v", refused.LiveEndpoints)
+	}
+	if r := readHostEndpointRefusal(t); r == nil || r.ID != "host-ep" || len(r.LiveEndpoints) != 1 {
+		t.Fatalf("refusal must be recorded for readiness and the Node Event, got %+v", r)
+	}
+}
+
+func TestCreateAndAttachHostEP_StaleIPWithOnlyDeadNamespaces_Replaced(t *testing.T) {
+	useTempHostEndpointRefusal(t)
+	mock := livePodMock(&HNSEndpointInfo{Id: "host-ep", Name: "Calico_ep", IPAddress: net.ParseIP("10.3.16.66"), VirtualNetwork: "net-1", State: 2}, false)
+
+	ep, err := createAndAttachHostEPWithAPI("Calico_ep", hostEndpointTestNetwork(), mustParseCIDR("10.3.16.0/26"), testLogger(), mock)
+	if err != nil {
+		t.Fatalf("endpoints whose namespace is gone carry no traffic and must not block replacement: %v", err)
+	}
+	if ep == nil || !ep.IPAddress.Equal(net.ParseIP("10.3.16.2")) || mock.deleteCalls != 1 {
+		t.Fatalf("expected replacement, got %+v with %d deletes", ep, mock.deleteCalls)
+	}
+	if r := readHostEndpointRefusal(t); r != nil {
+		t.Fatalf("no refusal expected, got %+v", r)
+	}
+}
+
+// A real subnet change recreates the HNS network first (networkSubnetsNeedRecreate),
+// which replaces every endpoint. The old host endpoint then belongs to the old
+// network, whose pods are gone, and is replaced even while the new network has pods.
+func TestCreateAndAttachHostEP_StaleIPOnReplacedNetwork_Replaced(t *testing.T) {
+	useTempHostEndpointRefusal(t)
+	mock := livePodMock(&HNSEndpointInfo{Id: "host-ep", Name: "Calico_ep", IPAddress: net.ParseIP("10.3.20.2"), VirtualNetwork: "old-net", State: 2}, false)
+	mock.local["net-1"] = []*HNSEndpointInfo{{Id: "new-pod-ep", Name: "new_Calico", VirtualNetwork: "net-1", State: 3, NamespaceID: "new-ns"}}
+	mock.namespaces["new-ns"] = true
+
+	ep, err := createAndAttachHostEPWithAPI("Calico_ep", hostEndpointTestNetwork(), mustParseCIDR("10.3.16.0/26"), testLogger(), mock)
+	if err != nil {
+		t.Fatalf("host endpoint of a replaced network must be replaced: %v", err)
+	}
+	if ep == nil || ep.VirtualNetwork != "net-1" || mock.deleteCalls != 1 {
+		t.Fatalf("expected replacement on the new network, got %+v with %d deletes", ep, mock.deleteCalls)
+	}
+}
+
+func TestCreateAndAttachHostEP_UnattachedThatCannotAttachWithLivePods_Refused(t *testing.T) {
+	useTempHostEndpointRefusal(t)
+	mock := livePodMock(&HNSEndpointInfo{Id: "host-ep", Name: "Calico_ep", IPAddress: net.ParseIP("10.3.16.2"), VirtualNetwork: "net-1", State: 1}, true)
+	mock.attachErrors = []error{fmt.Errorf("attach rejected")}
+
+	_, err := createAndAttachHostEPWithAPI("Calico_ep", hostEndpointTestNetwork(), mustParseCIDR("10.3.16.0/26"), testLogger(), mock)
+	var refused *HostEndpointReplacementRefusedError
+	if !errors.As(err, &refused) {
+		t.Fatalf("expected a refusal, got %v", err)
+	}
+	if mock.deleteCalls != 0 || mock.createCalls != 0 {
+		t.Fatalf("host endpoint was replaced under live pods: %d deletes, %d creates", mock.deleteCalls, mock.createCalls)
+	}
+	if r := readHostEndpointRefusal(t); r == nil || !strings.Contains(r.Reason, "attach rejected") {
+		t.Fatalf("refusal must be recorded with the attach failure, got %+v", r)
+	}
+}
+
+func TestCreateAndAttachHostEP_UnattachedThatCannotAttachWithOnlyDeadNamespaces_Recreated(t *testing.T) {
+	useTempHostEndpointRefusal(t)
+	mock := livePodMock(&HNSEndpointInfo{Id: "host-ep", Name: "Calico_ep", IPAddress: net.ParseIP("10.3.16.2"), VirtualNetwork: "net-1", State: 1}, false)
+	mock.attachErrors = []error{fmt.Errorf("attach rejected")}
+
+	ep, err := createAndAttachHostEPWithAPI("Calico_ep", hostEndpointTestNetwork(), mustParseCIDR("10.3.16.0/26"), testLogger(), mock)
+	if err != nil || ep == nil || ep.Id == "host-ep" || mock.deleteCalls != 1 {
+		t.Fatalf("expected a recreated endpoint, got %+v %v with %d deletes", ep, err, mock.deleteCalls)
+	}
+}
+
+func TestCreateAndAttachHostEP_EndpointListFailure_FailsClosed(t *testing.T) {
+	useTempHostEndpointRefusal(t)
+	mock := livePodMock(&HNSEndpointInfo{Id: "host-ep", Name: "Calico_ep", IPAddress: net.ParseIP("10.3.16.66"), VirtualNetwork: "net-1", State: 2}, false)
+	mock.listErr = errors.New("hns unavailable")
+
+	if _, err := createAndAttachHostEPWithAPI("Calico_ep", hostEndpointTestNetwork(), mustParseCIDR("10.3.16.0/26"), testLogger(), mock); err == nil {
+		t.Fatal("unknown pod endpoints must not permit replacing the host endpoint")
+	}
+	if mock.deleteCalls != 0 {
+		t.Fatalf("host endpoint deleted without knowing its pods: %d deletes", mock.deleteCalls)
+	}
+}
+
+// Once the node is drained and recovered, an attached host endpoint clears the
+// refusal so readiness returns.
+func TestCreateAndAttachHostEP_AttachedEndpointClearsRefusal(t *testing.T) {
+	useTempHostEndpointRefusal(t)
+	if err := winutils.RecordHostEndpointRefusal(winutils.NewHostEndpointRefusal("Calico_ep", "old", "net-1", "earlier", []string{"live_Calico"})); err != nil {
+		t.Fatal(err)
+	}
+	mock := livePodMock(&HNSEndpointInfo{Id: "host-ep", Name: "Calico_ep", IPAddress: net.ParseIP("10.3.16.2"), VirtualNetwork: "net-1", State: 2}, true)
+	if _, err := createAndAttachHostEPWithAPI("Calico_ep", hostEndpointTestNetwork(), mustParseCIDR("10.3.16.0/26"), testLogger(), mock); err != nil {
+		t.Fatal(err)
+	}
+	if r := readHostEndpointRefusal(t); r != nil {
+		t.Fatalf("refusal must clear once the host endpoint is attached, got %+v", r)
 	}
 }

@@ -83,6 +83,8 @@ type HNSEndpointInfo struct {
 	IPAddress      net.IP
 	// State is the HNS endpoint lifecycle state (hcsshim EndpointState).
 	State uint16
+	// NamespaceID is the HCN namespace the endpoint is attached to, if any.
+	NamespaceID string
 }
 
 // HNSNetworkAPI abstracts HNS network operations for testing.
@@ -136,6 +138,23 @@ type HNSEndpointAPI interface {
 	Delete(endpoint *HNSEndpointInfo) error
 	Create(jsonRequest string) (*HNSEndpointInfo, error)
 	HostAttach(endpoint *HNSEndpointInfo, compartmentID uint16) error
+	// LocalEndpoints lists the network's endpoints on this host, excluding
+	// remote endpoints.
+	LocalEndpoints(networkID string) ([]*HNSEndpointInfo, error)
+	// NamespaceExists reports whether an HCN namespace still exists.
+	NamespaceExists(namespaceID string) (bool, error)
+}
+
+// HostEndpointReplacementRefusedError reports that replacing the host endpoint
+// was refused because pod endpoints attached to live namespaces depend on it.
+type HostEndpointReplacementRefusedError struct {
+	Endpoint, ID, Network, Reason string
+	LiveEndpoints                 []string
+}
+
+func (e *HostEndpointReplacementRefusedError) Error() string {
+	return fmt.Sprintf("refusing to replace host endpoint %s (%s) on network %s: %s; %d pod endpoint(s) attached to live namespaces would lose their host path: %s",
+		e.Endpoint, e.ID, e.Network, e.Reason, len(e.LiveEndpoints), strings.Join(e.LiveEndpoints, ", "))
 }
 
 // getNthIP returns the network address of PodCIDR offset by n. Carries

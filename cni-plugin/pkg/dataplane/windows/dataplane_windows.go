@@ -1056,16 +1056,46 @@ func (r *realHNSEndpoint) HostAttach(endpoint *HNSEndpointInfo, compartmentID ui
 	return ep.HostAttach(compartmentID)
 }
 
+func (r *realHNSEndpoint) LocalEndpoints(networkID string) ([]*HNSEndpointInfo, error) {
+	endpoints, err := hcsshim.HNSListEndpointRequest()
+	if err != nil {
+		return nil, err
+	}
+	var local []*HNSEndpointInfo
+	for i := range endpoints {
+		ep := &endpoints[i]
+		if ep.IsRemoteEndpoint || !strings.EqualFold(ep.VirtualNetwork, networkID) {
+			continue
+		}
+		local = append(local, hcsshimEndpointToInfo(ep))
+	}
+	return local, nil
+}
+
+func (r *realHNSEndpoint) NamespaceExists(namespaceID string) (bool, error) {
+	if _, err := hcn.GetNamespaceByID(namespaceID); err != nil {
+		if (realNamespaceReferences{}).isNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 var defaultHNSEndpoint HNSEndpointAPI = &realHNSEndpoint{}
 
 func hcsshimEndpointToInfo(ep *hcsshim.HNSEndpoint) *HNSEndpointInfo {
-	return &HNSEndpointInfo{
+	info := &HNSEndpointInfo{
 		Id:             ep.Id,
 		Name:           ep.Name,
 		VirtualNetwork: ep.VirtualNetwork,
 		IPAddress:      ep.IPAddress,
 		State:          uint16(ep.State),
 	}
+	if ep.Namespace != nil {
+		info.NamespaceID = ep.Namespace.ID
+	}
+	return info
 }
 
 // CreateAndAttachHostEP creates (or reuses) the host endpoint on an HNS network.
