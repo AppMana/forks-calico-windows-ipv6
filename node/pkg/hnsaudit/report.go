@@ -108,3 +108,10 @@ func writeOffset(path string, offset int64) error {
 	}
 	return os.Rename(temporary, path)
 }
+
+// ReportHostEndpointRefusal posts the outstanding host endpoint refusal, if
+// any, as a Warning Event on the Node. The Event is named by the record, so
+// repeated calls report one refusal once.
+func ReportHostEndpointRefusal(ctx context.Context, client kubernetes.Interface, nodeName string) error {
+	return nil
+}

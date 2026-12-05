@@ -28,6 +28,40 @@ BeforeAll {
     $env:CALICO_HNS_DELETION_LOG = Join-Path ([IO.Path]::GetTempPath()) ("calico-hns-deletions-" + [guid]::NewGuid().ToString('N') + ".log")
 }
 
+Describe 'Host endpoint replacement refusal' {
+    It 'keeps calico-node-windows unready through the readiness pending paths' {
+        Get-CalicoHostEndpointRefusalPath | Should -Be 'C:\var\lib\calico\host-endpoint-replacement-refused.json'
+        Get-CalicoNodeReadinessPendingPaths | Should -Contain (Get-CalicoHostEndpointRefusalPath)
+    }
+    It 'rejects readiness while a refusal is recorded' {
+        $marker = Join-Path $TestDrive 'bridge-epoch.flag'
+        $refusal = Join-Path $TestDrive 'host-endpoint-replacement-refused.json'
+        [IO.File]::WriteAllText($marker, '{"NetworkID":"completed-network"}')
+        $state = @{
+            Networks = @([pscustomobject]@{Name='Calico'; Type='L2Bridge'; Id='completed-network'; ManagementIP='192.0.2.20'})
+            Addresses = @([pscustomobject]@{IPAddress='192.0.2.20'; InterfaceIndex=9; AddressState='Preferred'})
+            BootTime = (Get-Date).AddHours(-1); MarkerPath = $marker; PendingPaths = @($refusal)
+            RoutingRunning = $true; IPv6 = $false; StartupCompleted = $true
+        }
+        Test-CalicoBGPNodeReadyState @state | Should -BeTrue
+        [IO.File]::WriteAllText($refusal, '{"endpoint":"Calico_ep"}')
+        Test-CalicoBGPNodeReadyState @state | Should -BeFalse
+    }
+    It 'changes the report trigger when a refusal is recorded or cleared' {
+        $env:CALICO_HOST_ENDPOINT_REFUSAL = Join-Path $TestDrive 'refused.json'
+        try {
+            $before = Get-CalicoHnsReportTrigger
+            [IO.File]::WriteAllText($env:CALICO_HOST_ENDPOINT_REFUSAL, '{"endpoint":"Calico_ep"}')
+            $recorded = Get-CalicoHnsReportTrigger
+            $recorded | Should -Not -Be $before
+            Remove-Item $env:CALICO_HOST_ENDPOINT_REFUSAL
+            Get-CalicoHnsReportTrigger | Should -Be $before
+        } finally {
+            Remove-Item Env:\CALICO_HOST_ENDPOINT_REFUSAL
+        }
+    }
+}
+
 Describe 'Completed BGP node readiness' {
     BeforeEach {
         $marker = Join-Path $TestDrive 'bridge-epoch.flag'

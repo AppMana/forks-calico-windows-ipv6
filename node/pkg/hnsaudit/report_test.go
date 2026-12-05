@@ -70,3 +70,34 @@ func TestEventMarksFailedDeletion(t *testing.T) {
 		t.Fatalf("%+v", e)
 	}
 }
+
+func TestReportHostEndpointRefusalPostsOneNodeWarning(t *testing.T) {
+	old := winutils.HostEndpointRefusalPath
+	winutils.HostEndpointRefusalPath = filepath.Join(t.TempDir(), "refused.json")
+	t.Cleanup(func() { winutils.HostEndpointRefusalPath = old })
+	client := fake.NewSimpleClientset()
+
+	if err := ReportHostEndpointRefusal(context.Background(), client, "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := winutils.RecordHostEndpointRefusal(winutils.NewHostEndpointRefusal("Calico_ep", "host-ep", "net-1", "attaching it to the host failed", []string{"pod_Calico"})); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := ReportHostEndpointRefusal(context.Background(), client, "node-a"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	events, err := client.CoreV1().Events("default").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events.Items) != 1 {
+		t.Fatalf("want exactly one Event for one refusal, got %d", len(events.Items))
+	}
+	e := events.Items[0]
+	if e.InvolvedObject.Kind != "Node" || e.InvolvedObject.Name != "node-a" || e.Type != corev1.EventTypeWarning ||
+		e.Reason != "HostEndpointReplacementRefused" || !strings.Contains(e.Message, "pod_Calico") || !strings.Contains(e.Message, "attaching it to the host failed") {
+		t.Fatalf("unexpected event %+v", e)
+	}
+}
