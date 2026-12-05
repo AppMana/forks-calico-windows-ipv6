@@ -136,7 +136,7 @@ const (
 // The lifecycle of an Endpoint goes through created, attached, AttachedSharing - endpoint is being shared with other containers,
 // detached, after being attached, degraded and finally destroyed.
 func (es EndpointState) String() string {
-	return [...]string{"Uninitialized", "Attached", "AttachedSharing", "Detached", "Degraded", "Destroyed"}[es]
+	return [...]string{"Uninitialized", "Created", "Attached", "AttachedSharing", "Detached", "Degraded", "Destroyed"}[es]
 }
 
 // HNSEndpoint represents a network endpoint in HNS

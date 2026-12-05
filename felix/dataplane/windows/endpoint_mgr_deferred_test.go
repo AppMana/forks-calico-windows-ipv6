@@ -544,6 +544,68 @@ func TestCompleteDeferredWork_EndpointRemoval(t *testing.T) {
 	}
 }
 
+// Kubelet recreates a dead pod sandbox under the same workload endpoint with a
+// new address and a new HNS endpoint. The rendered rules do not depend on the
+// address, so they equal what the old endpoint received; the new endpoint
+// still has only the CNI's default policies and must be programmed.
+func TestCompleteDeferredWork_ProgramsRecreatedSandboxEndpoint(t *testing.T) {
+	mock := &hns.MockAPI{Endpoints: []hns.HNSEndpoint{{
+		Id: "ep-old", IPAddress: net.ParseIP("10.3.245.141"), VirtualNetworkName: "Calico",
+		SharedContainers: []string{"sandbox-old"}, State: hns.Attached,
+	}}}
+	m := newTestEndpointManagerWithPolicySets(mock, &mockPolicySets{})
+	wepID := types.WorkloadEndpointID{OrchestratorId: "k8s", WorkloadId: "runtime/unit", EndpointId: "eth0"}
+	m.pendingWlEpUpdates[wepID] = &proto.WorkloadEndpoint{Name: "unit", ProfileIds: []string{"default"}, Ipv4Nets: []string{"10.3.245.141/32"}}
+	if err := m.CompleteDeferredWork(); err != nil {
+		t.Fatalf("initial programming: %v", err)
+	}
+	if len(mock.ACLUpdates["ep-old"]) == 0 {
+		t.Fatal("old sandbox endpoint was not programmed")
+	}
+
+	mock.Endpoints = []hns.HNSEndpoint{{
+		Id: "ep-new", IPAddress: net.ParseIP("10.3.245.156"), VirtualNetworkName: "Calico",
+		SharedContainers: []string{"sandbox-new"}, State: hns.Attached,
+	}}
+	m.OnUpdate(&proto.WorkloadEndpointUpdate{
+		Id:       &proto.WorkloadEndpointID{OrchestratorId: "k8s", WorkloadId: "runtime/unit", EndpointId: "eth0"},
+		Endpoint: &proto.WorkloadEndpoint{Name: "unit", ProfileIds: []string{"default"}, Ipv4Nets: []string{"10.3.245.156/32"}},
+	})
+	if err := m.CompleteDeferredWork(); err != nil {
+		t.Fatalf("recreated sandbox: %v", err)
+	}
+	if len(mock.ACLUpdates["ep-new"]) == 0 {
+		t.Fatal("recreated sandbox endpoint kept the CNI's default policies")
+	}
+}
+
+// Calico CNI writes the workload endpoint before the container attaches to
+// its HNS endpoint, and Felix ignores endpoints that are not attached. Policy
+// churn runs many deferred-work passes in that window; the workload must stay
+// wanted until it attaches or the datastore removes it.
+func TestCompleteDeferredWork_WaitsForEndpointAttachAcrossPasses(t *testing.T) {
+	mock := &hns.MockAPI{Endpoints: []hns.HNSEndpoint{{
+		Id: "ep-attaching", IPAddress: net.ParseIP("10.3.245.156"), VirtualNetworkName: "Calico", State: hns.Created,
+	}}}
+	m := newTestEndpointManagerWithPolicySets(mock, &mockPolicySets{})
+	wepID := types.WorkloadEndpointID{OrchestratorId: "k8s", WorkloadId: "runtime/unit", EndpointId: "eth0"}
+	m.pendingWlEpUpdates[wepID] = &proto.WorkloadEndpoint{Name: "unit", ProfileIds: []string{"default"}, Ipv4Nets: []string{"10.3.245.156/32"}}
+	for pass := 1; pass <= 20; pass++ {
+		if err := m.CompleteDeferredWork(); err != ErrUnknownEndpoint {
+			t.Fatalf("pass %d before attach: expected ErrUnknownEndpoint, got %v", pass, err)
+		}
+		m.ProcessPolicyProfileUpdate("profile-default")
+	}
+	mock.Endpoints[0].State = hns.Attached
+	mock.Endpoints[0].SharedContainers = []string{"sandbox"}
+	if err := m.CompleteDeferredWork(); err != nil {
+		t.Fatalf("after attach: %v", err)
+	}
+	if len(mock.ACLUpdates["ep-attaching"]) == 0 {
+		t.Fatal("endpoint was never programmed after it attached")
+	}
+}
+
 func defaultNetworkRegexp() *regexp.Regexp {
 	r, _ := regexp.Compile(defaultNetworkName)
 	return r
