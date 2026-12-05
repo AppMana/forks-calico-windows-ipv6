@@ -16,6 +16,7 @@ package windows
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -829,14 +830,77 @@ func hnsEndpointIsAttached(endpoint *HNSEndpointInfo) bool {
 // network and makes sure it is attached to the host compartment. An endpoint
 // left created but unattached, for example by an interruption between Create
 // and HostAttach, is attached; if that fails it is deleted and recreated.
+// An existing host endpoint is never replaced while pod endpoints on its
+// network are attached to live namespaces: the replacement is refused and
+// recorded, which keeps calico-node-windows unready and posts a Warning Event
+// on the Node, until an attached host endpoint clears the record.
 func createAndAttachHostEPWithAPI(epName string, hnsNetwork *HNSNetworkInfo, subNet *net.IPNet, logger *logrus.Entry, api HNSEndpointAPI) (*HNSEndpointInfo, error) {
+	ep, err := ensureHostEP(epName, hnsNetwork, subNet, logger, api)
+	if err != nil {
+		var refused *HostEndpointReplacementRefusedError
+		if errors.As(err, &refused) {
+			logger.WithError(err).Error("Host endpoint replacement refused; calico-node-windows stays unready until the node is drained and recovered")
+			record := winutils.NewHostEndpointRefusal(refused.Endpoint, refused.ID, refused.Network, refused.Reason, refused.LiveEndpoints)
+			if recordErr := winutils.RecordHostEndpointRefusal(record); recordErr != nil {
+				logger.WithError(recordErr).Error("Unable to record the host endpoint refusal")
+			}
+		}
+		return nil, err
+	}
+	if clearErr := winutils.ClearHostEndpointRefusal(); clearErr != nil {
+		logger.WithError(clearErr).Warn("Unable to clear the host endpoint refusal record")
+	}
+	return ep, nil
+}
+
+// livePodEndpoints names the endpoints on networkID, other than the host
+// endpoint, that are attached to an HCN namespace that still exists. Endpoints
+// whose namespace is gone (sandboxes that did not survive a reboot or teardown)
+// carry no traffic.
+func livePodEndpoints(networkID, hostEndpointID string, api HNSEndpointAPI) ([]string, error) {
+	endpoints, err := api.LocalEndpoints(networkID)
+	if err != nil {
+		return nil, fmt.Errorf("list endpoints on network %s: %w", networkID, err)
+	}
+	var live []string
+	for _, ep := range endpoints {
+		if strings.EqualFold(ep.Id, hostEndpointID) || isUnattachedNamespaceID(ep.NamespaceID) {
+			continue
+		}
+		exists, err := api.NamespaceExists(ep.NamespaceID)
+		if err != nil {
+			return nil, fmt.Errorf("look up namespace %s of endpoint %s: %w", ep.NamespaceID, ep.Name, err)
+		}
+		if exists {
+			live = append(live, ep.Name)
+		}
+	}
+	return live, nil
+}
+
+// deleteHostEPIfNoLivePods deletes the host endpoint only when no pod endpoint
+// on its network is attached to a live namespace. Replacing it under running
+// pods leaves them without a host path until their sandboxes are recreated.
+func deleteHostEPIfNoLivePods(hostEP *HNSEndpointInfo, reason string, api HNSEndpointAPI) error {
+	live, err := livePodEndpoints(hostEP.VirtualNetwork, hostEP.Id, api)
+	if err != nil {
+		return fmt.Errorf("refusing to replace host endpoint %s without knowing its pods: %w", hostEP.Name, err)
+	}
+	if len(live) > 0 {
+		return &HostEndpointReplacementRefusedError{Endpoint: hostEP.Name, ID: hostEP.Id, Network: hostEP.VirtualNetwork, Reason: reason, LiveEndpoints: live}
+	}
+	return api.Delete(hostEP)
+}
+
+func ensureHostEP(epName string, hnsNetwork *HNSNetworkInfo, subNet *net.IPNet, logger *logrus.Entry, api HNSEndpointAPI) (*HNSEndpointInfo, error) {
 	var err error
 	endpointAddress := getNthIP(subNet, 2)
 
 	hnsEndpoint, _ := api.GetByName(epName)
 	if hnsEndpoint != nil {
 		if !hnsEndpoint.IPAddress.Equal(endpointAddress) {
-			if err = api.Delete(hnsEndpoint); err != nil {
+			reason := fmt.Sprintf("its address %s is not the network's host address %s", hnsEndpoint.IPAddress, endpointAddress)
+			if err = deleteHostEPIfNoLivePods(hnsEndpoint, reason, api); err != nil {
 				logger.Errorf("Unable to delete existing bridge endpoint [%v], error: %v", epName, err)
 				return nil, err
 			}
@@ -852,7 +916,7 @@ func createAndAttachHostEPWithAPI(epName string, hnsNetwork *HNSNetworkInfo, sub
 				return hnsEndpoint, nil
 			}
 			logger.Warnf("Unable to hot attach existing bridge endpoint [%v], recreating it: %v", epName, err)
-			if err = api.Delete(hnsEndpoint); err != nil {
+			if err = deleteHostEPIfNoLivePods(hnsEndpoint, fmt.Sprintf("attaching it to the host failed: %v", err), api); err != nil {
 				logger.Errorf("Unable to delete unattached bridge endpoint [%v], error: %v", epName, err)
 				return nil, err
 			}
