@@ -108,4 +108,7 @@ func (_ API) HNSListEndpointRequest() ([]HNSEndpoint, error) {
 // Attached is the HNS endpoint lifecycle state used by the real Windows API.
 // hcsshim exposes HNSEndpoint but keeps its state constants in internal/hns.
 // Keep this untyped constant compatible with that field and the Linux test shim.
-const Attached = 2
+const (
+	Created  = 1
+	Attached = 2
+)

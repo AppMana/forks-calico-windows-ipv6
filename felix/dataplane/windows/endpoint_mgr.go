@@ -50,13 +50,6 @@ const (
 	// the default hns network name to use if the envNetworkName environment
 	// variable does not resolve to a value
 	defaultNetworkName = "(?i)calico.*"
-	// maxMissingEndpointRetries bounds how long a vanished Windows HNS
-	// endpoint can block deferred work. Kubernetes can delete short-lived
-	// pod sandboxes before Felix observes the corresponding workload endpoint
-	// delete, especially during build pod churn. In that case there is no HNS
-	// endpoint left to program, so retrying forever only blocks unrelated
-	// policy work.
-	maxMissingEndpointRetries = 3
 )
 
 var (
@@ -78,15 +71,19 @@ type endpointManager struct {
 	activeWlEndpoints map[types.WorkloadEndpointID]*proto.WorkloadEndpoint
 	// activeWlACLPolicies stores the active/current hns policy rules that were applied per endpoint
 	activeWlACLPolicies map[types.WorkloadEndpointID][]*hns.ACLPolicy
-	// missingEndpointRetries tracks unresolved HNS endpoints across deferred
-	// work passes so stale workload endpoints cannot keep the Windows dataplane
-	// in a permanent retry loop.
-	missingEndpointRetries map[types.WorkloadEndpointID]int
+	// activeHnsEndpointIds records which HNS endpoint received activeWlACLPolicies.
+	// A recreated pod sandbox keeps its workload endpoint but gets a new HNS
+	// endpoint with only the CNI's default policies, so equal rules are not
+	// proof that the current HNS endpoint has them.
+	activeHnsEndpointIds map[types.WorkloadEndpointID]string
 	// addressToEndpointId serves as a hns endpoint id cache. It enables us to lookup the hns
 	// endpoint id for a given endpoint ip address.
 	addressToEndpointId map[string]string
 	// lastCacheUpdate records the last time that the addressToEndpointId map was refreshed.
 	lastCacheUpdate time.Time
+	// passStart is when the current CompleteDeferredWork pass began. A pass
+	// lists HNS endpoints at most once, however many workloads are waiting.
+	passStart time.Time
 	hns             hnsInterface
 
 	// pendingIPSetUpdate stores any ipset id which has been updated.
@@ -174,8 +171,8 @@ func newEndpointManager(hnsInterface hnsInterface,
 		addressToEndpointId:    make(map[string]string),
 		activeWlEndpoints:      map[types.WorkloadEndpointID]*proto.WorkloadEndpoint{},
 		activeWlACLPolicies:    map[types.WorkloadEndpointID][]*hns.ACLPolicy{},
+		activeHnsEndpointIds:   map[types.WorkloadEndpointID]string{},
 		pendingWlEpUpdates:     map[types.WorkloadEndpointID]*proto.WorkloadEndpoint{},
-		missingEndpointRetries: map[types.WorkloadEndpointID]int{},
 		pendingIPSetUpdate:     set.New[string](),
 		hostAddrs:              hostIPv4s,
 	}
@@ -397,6 +394,7 @@ func (m *endpointManager) CompleteDeferredWork() error {
 		m.pendingHostAddrs = nil
 	}
 
+	m.passStart = time.Now()
 	if len(m.pendingWlEpUpdates) > 0 {
 		// HnsEndpointCache needs to be refreshed before endpoint manager processes any
 		// WEP updates. This is because an IP address can be recycled and assigned to a
@@ -433,27 +431,17 @@ func (m *endpointManager) CompleteDeferredWork() error {
 				}
 			}
 			if endpointId == "" {
-				// Failed to find the associated HNS endpoint id. This can be
-				// transient while the sandbox is still being created, but it
-				// can also be stale when Kubernetes deletes a short-lived pod
-				// before Felix observes the workload endpoint delete. Keep a
-				// small retry budget, then discard the stale update so it does
-				// not block unrelated policy programming forever.
-				retries := m.missingEndpointRetries[id] + 1
-				m.missingEndpointRetries[id] = retries
-				logCxt.WithField("retries", retries).Warn("Failed to look up HNS endpoint for workload")
-				if retries <= maxMissingEndpointRetries {
-					missingEndpoints = true
-					continue
-				}
-				logCxt.WithField("retries", retries).Warn("Dropping stale workload update after repeated missing HNS endpoint lookups")
-				delete(m.activeWlEndpoints, id)
-				delete(m.pendingWlEpUpdates, id)
-				delete(m.missingEndpointRetries, id)
+				// No attached HNS endpoint has this workload's address yet:
+				// the CNI writes the workload endpoint before the container
+				// attaches, and a dead sandbox leaves the workload without one
+				// until kubelet recreates it. The workload stays pending until
+				// its endpoint attaches or the datastore removes it; the other
+				// pending workloads in this pass are still programmed.
+				logCxt.Warn("Failed to look up HNS endpoint for workload")
+				missingEndpoints = true
 				continue
 			}
 
-			delete(m.missingEndpointRetries, id)
 			if m.ensureEndpointMTU != nil {
 				if err := m.ensureEndpointMTU(endpointId); err != nil {
 					logCxt.WithError(err).Warn("Deferring endpoint policy until MTU is verified")
@@ -532,7 +520,7 @@ func (m *endpointManager) CompleteDeferredWork() error {
 			rules := m.getHnsPolicyRules(id, endpointId, flatIngressRules, flatEgressRules)
 			// Check if the rules have already been applied.
 			rulesApplied, ok := m.activeWlACLPolicies[id]
-			if !ok || !reflect.DeepEqual(rules, rulesApplied) {
+			if !ok || m.activeHnsEndpointIds[id] != endpointId || !reflect.DeepEqual(rules, rulesApplied) {
 				// Apply updated rules to the endpoint.
 				err := m.applyRules(id, endpointId, rules)
 				if err != nil {
@@ -542,6 +530,7 @@ func (m *endpointManager) CompleteDeferredWork() error {
 				}
 
 				m.activeWlACLPolicies[id] = rules
+				m.activeHnsEndpointIds[id] = endpointId
 			} else {
 				logCxt := log.WithFields(log.Fields{"id": id, "endpointId": endpointId})
 				logCxt.Debug("No new rules applied to the endpoint")
@@ -555,8 +544,8 @@ func (m *endpointManager) CompleteDeferredWork() error {
 			logCxt.Info("Processing endpoint removal")
 			delete(m.activeWlEndpoints, id)
 			delete(m.activeWlACLPolicies, id)
+			delete(m.activeHnsEndpointIds, id)
 			delete(m.pendingWlEpUpdates, id)
-			delete(m.missingEndpointRetries, id)
 		}
 	}
 
@@ -809,7 +798,9 @@ func (m *endpointManager) getCurrentIPv6Addrs() []string {
 // is performed. If no entry is found in the cache, then we will attempt to refresh the cache. If
 // the id is still not found, we fail and let the caller implement any needed retry/backoff logic.
 func (m *endpointManager) getHnsEndpointId(ip string) (string, error) {
-	allowRefresh := true
+	// A cache already listed during this pass is current; listing again for
+	// each waiting address would cost one HNS query per workload per pass.
+	allowRefresh := m.passStart.IsZero() || !m.lastCacheUpdate.After(m.passStart)
 	for {
 		// First check the endpoint cache
 		id, ok := m.addressToEndpointId[ip]

@@ -66,8 +66,8 @@ func newTestEndpointManagerWithPolicySets(mockHNS *hns.MockAPI, ps policysets.Po
 		addressToEndpointId:    make(map[string]string),
 		activeWlEndpoints:      map[types.WorkloadEndpointID]*proto.WorkloadEndpoint{},
 		activeWlACLPolicies:    map[types.WorkloadEndpointID][]*hns.ACLPolicy{},
+		activeHnsEndpointIds:   map[types.WorkloadEndpointID]string{},
 		pendingWlEpUpdates:     map[types.WorkloadEndpointID]*proto.WorkloadEndpoint{},
-		missingEndpointRetries: map[types.WorkloadEndpointID]int{},
 		pendingIPSetUpdate:     set.New[string](),
 	}
 }
@@ -222,7 +222,7 @@ func TestCompleteDeferredWork_UnresolvableEndpoint(t *testing.T) {
 	}
 }
 
-func TestCompleteDeferredWork_DropsStaleEndpointAfterPolicyRefresh(t *testing.T) {
+func TestCompleteDeferredWork_KeepsWorkloadWithVanishedEndpointUntilRemoved(t *testing.T) {
 	mock := &hns.MockAPI{
 		Endpoints: []hns.HNSEndpoint{
 			{
@@ -258,38 +258,38 @@ func TestCompleteDeferredWork_DropsStaleEndpointAfterPolicyRefresh(t *testing.T)
 		t.Fatal("workload should be active after initial programming")
 	}
 
-	// This is the observed failure mode: the short-lived build pod sandbox
-	// has already disappeared from HNS, but Felix has not observed the
-	// corresponding workload endpoint delete. A later profile/policy update
-	// queues the active workload for reprogramming and HNS lookup now fails.
+	// The pod's sandbox has disappeared from HNS (it died, or the pod is
+	// being deleted) while its workload endpoint still exists. A later
+	// profile/policy update queues the active workload and HNS lookup fails.
 	mock.Endpoints = []hns.HNSEndpoint{}
 	m.ProcessPolicyProfileUpdate("profile-default")
 	if _, pending := m.pendingWlEpUpdates[wepID]; !pending {
 		t.Fatal("profile update should have queued the active workload for refresh")
 	}
 
-	for i := 0; i < maxMissingEndpointRetries; i++ {
-		err := m.CompleteDeferredWork()
-		if err != ErrUnknownEndpoint {
-			t.Fatalf("retry %d: expected ErrUnknownEndpoint, got %v", i+1, err)
+	for i := 1; i <= 10; i++ {
+		if err := m.CompleteDeferredWork(); err != ErrUnknownEndpoint {
+			t.Fatalf("pass %d: expected ErrUnknownEndpoint, got %v", i, err)
 		}
 		if _, pending := m.pendingWlEpUpdates[wepID]; !pending {
-			t.Fatalf("retry %d: workload should remain pending until retry budget is exhausted", i+1)
+			t.Fatalf("pass %d: workload must stay pending while the datastore still has it", i)
 		}
 	}
 
-	err := m.CompleteDeferredWork()
-	if err != nil {
-		t.Fatalf("expected stale missing endpoint to be dropped without error, got %v", err)
+	m.OnUpdate(&proto.WorkloadEndpointRemove{Id: &proto.WorkloadEndpointID{
+		OrchestratorId: "k8s", WorkloadId: "default/build-pod-gone", EndpointId: "eth0",
+	}})
+	if err := m.CompleteDeferredWork(); err != nil {
+		t.Fatalf("removal: %v", err)
 	}
 	if _, pending := m.pendingWlEpUpdates[wepID]; pending {
-		t.Error("stale missing workload should have been removed from pending updates")
+		t.Error("removed workload should not be pending")
 	}
 	if _, active := m.activeWlEndpoints[wepID]; active {
-		t.Error("stale missing workload should have been removed from active endpoints")
+		t.Error("removed workload should not be active")
 	}
-	if _, tracked := m.missingEndpointRetries[wepID]; tracked {
-		t.Error("missing endpoint retry state should have been cleared")
+	if _, applied := m.activeHnsEndpointIds[wepID]; applied {
+		t.Error("removed workload should not keep its applied HNS endpoint")
 	}
 }
 
@@ -335,9 +335,6 @@ func TestCompleteDeferredWork_MissingEndpointCanRecoverBeforeRetryBudget(t *test
 	}
 	if _, pending := m.pendingWlEpUpdates[wepID]; pending {
 		t.Error("workload should not remain pending after endpoint appears")
-	}
-	if _, tracked := m.missingEndpointRetries[wepID]; tracked {
-		t.Error("missing endpoint retry state should have been cleared after recovery")
 	}
 }
 
