@@ -255,6 +255,62 @@ function Render-CNIConfigTemplate([string]$TemplatePath, [hashtable]$Subs)
     return $rendered
 }
 
+# Move-CalicoFileReplacing atomically renames Source over Destination.
+# Readers that open the destination with delete sharing do not block the
+# rename. A reader without delete sharing makes Windows refuse it with a
+# sharing violation or access denied; the rename is retried until that
+# reader closes, up to TimeoutSeconds. Any other failure throws at once.
+function Move-CalicoFileReplacing
+{
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [int]$TimeoutSeconds = 30
+    )
+    if ([Environment]::OSVersion.Platform -ne 'Win32NT') {
+        # rename(2) replaces the destination atomically.
+        [System.IO.File]::Move($Source, $Destination, $true)
+        return
+    }
+    if (-not ('Calico.FileReplace.NativeMethods' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace Calico.FileReplace {
+    public static class NativeMethods {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool MoveFileExW(string existingFileName, string newFileName, uint flags);
+    }
+}
+'@ -ErrorAction Stop | Out-Null
+    }
+    $MOVEFILE_REPLACE_EXISTING = 0x1
+    $MOVEFILE_WRITE_THROUGH = 0x8
+    $ERROR_ACCESS_DENIED = 5
+    $ERROR_SHARING_VIOLATION = 32
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ($true) {
+        if ([Calico.FileReplace.NativeMethods]::MoveFileExW($Source, $Destination, $MOVEFILE_REPLACE_EXISTING -bor $MOVEFILE_WRITE_THROUGH)) {
+            return
+        }
+        $code = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        $message = (New-Object System.ComponentModel.Win32Exception($code)).Message
+        # Access denied is also how Windows reports a directory or read-only
+        # file at the destination; only a plain file held open is waited on.
+        $held = ($code -eq $ERROR_SHARING_VIOLATION) -or (
+            ($code -eq $ERROR_ACCESS_DENIED) -and
+            [System.IO.File]::Exists($Destination) -and
+            -not ([System.IO.File]::GetAttributes($Destination) -band [System.IO.FileAttributes]::ReadOnly))
+        if (-not $held) {
+            throw "Cannot replace ${Destination}: $message (error $code)"
+        }
+        if ([DateTime]::UtcNow -ge $deadline) {
+            throw "Cannot replace ${Destination}: still held open after $TimeoutSeconds seconds: $message (error $code)"
+        }
+        Start-Sleep -Milliseconds 100
+    }
+}
+
 # Write-CNIConfig regenerates the CNI config file from the template at
 # $BaseDir\cni.conf.template, substituting current env-var-derived values.
 # Idempotent: safe to call on every container start to pick up configmap
@@ -277,14 +333,38 @@ function Write-CNIConfig([string]$BaseDir = $baseDir)
     }
     $null = $rendered | ConvertFrom-Json
 
+    $content = [System.Text.Encoding]::ASCII.GetBytes($rendered + [Environment]::NewLine)
+    if ([System.IO.File]::Exists($cniConfFile)) {
+        # Readers such as the container runtime may hold the file; reading
+        # with full sharing never disturbs them.
+        $stream = [System.IO.File]::Open($cniConfFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite,Delete')
+        try {
+            $existing = New-Object byte[] $stream.Length
+            $read = 0
+            while ($read -lt $existing.Length) {
+                $n = $stream.Read($existing, $read, $existing.Length - $read)
+                if ($n -le 0) { break }
+                $read += $n
+            }
+        } finally { $stream.Dispose() }
+        $same = $read -eq $content.Length
+        for ($i = 0; $same -and $i -lt $read; $i++) {
+            if ($existing[$i] -ne $content[$i]) { $same = $false }
+        }
+        if ($same) {
+            Write-Host "CNI configuration is unchanged."
+            return
+        }
+    }
+
     $tmpFile = "$cniConfFile.$PID.tmp"
     try {
-        [System.IO.File]::WriteAllText($tmpFile, $rendered + [Environment]::NewLine, [System.Text.Encoding]::ASCII)
+        [System.IO.File]::WriteAllBytes($tmpFile, $content)
         $tmpInfo = Get-Item -LiteralPath $tmpFile
         if ($tmpInfo.Length -le 0) {
             throw "Rendered CNI configuration temp file is empty."
         }
-        Move-Item -LiteralPath $tmpFile -Destination $cniConfFile -Force -ErrorAction Stop
+        Move-CalicoFileReplacing -Source $tmpFile -Destination $cniConfFile
     } catch {
         Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
         throw

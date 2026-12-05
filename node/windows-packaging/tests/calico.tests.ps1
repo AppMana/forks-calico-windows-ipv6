@@ -1756,14 +1756,12 @@ Describe "Write-CNIConfig" {
         '{"cniVersion":"0.4.0","name":"Calico","type":"calico"}' | Set-Content -Path $template -Encoding ASCII
         # A directory at the config path is not a sharing conflict.
         New-Item -ItemType Directory -Path (Join-Path $confDir "10-calico.conf") | Out-Null
-        $env:CALICO_FILE_REPLACE_TIMEOUT_SECONDS = '30'
         $watch = [Diagnostics.Stopwatch]::StartNew()
-        try {
-            InModuleScope $script:moduleName -Parameters @{ BaseDir = $baseDir } {
-                Mock Build-CNIConfigSubstitutions { @{} }
-                { Write-CNIConfig -BaseDir $BaseDir } | Should -Throw
-            }
-        } finally { $env:CALICO_FILE_REPLACE_TIMEOUT_SECONDS = $null }
+        InModuleScope $script:moduleName -Parameters @{ BaseDir = $baseDir } {
+            Mock Build-CNIConfigSubstitutions { @{} }
+            { Write-CNIConfig -BaseDir $BaseDir } | Should -Throw
+        }
+        # The replace waits up to 30 seconds only for a reader to close.
         $watch.Elapsed.TotalSeconds | Should -BeLessThan 10
         Get-ChildItem $confDir -Filter "*.tmp" | Should -BeNullOrEmpty
     }

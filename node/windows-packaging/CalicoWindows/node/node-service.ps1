@@ -717,18 +717,77 @@ if (-not (Test-Path $cniSrc)) {
     if ($sb) { $cniSrc = Join-Path $sb "opt\cni\bin" }
 }
 if ((Test-Path $cniSrc) -and ($cniSrc -ne $cniDst)) {
-    # A sharing violation must fail startup so Kubernetes retries it. Never
-    # report success or proceed with configuration after a failed upgrade.
+    # The container runtime runs calico.exe from here for every pod network
+    # operation, including retries for pods still bound after a reboot, so a
+    # binary may be running at any moment. Windows refuses to overwrite a
+    # running image but allows renaming it: identical binaries are left
+    # alone, and a changed one is renamed aside before the new one takes its
+    # name. Aside copies are deleted once nothing runs them. Any other error
+    # fails startup; never proceed with configuration after a failed upgrade.
+    $removeAsideCopy = {
+        param([string]$Path)
+        try {
+            [System.IO.File]::Delete($Path)
+            return $true
+        } catch [System.UnauthorizedAccessException] {
+            # A running image cannot be deleted.
+        } catch [System.IO.IOException] {
+            if ($_.Exception.HResult -ne -2147024864) { throw }  # ERROR_SHARING_VIOLATION
+        }
+        Write-Host "Keeping $Path until the process running it exits"
+        return $false
+    }
     try {
         New-Item -ItemType Directory -Force -Path $cniDst -ErrorAction Stop | Out-Null
-        Copy-Item (Join-Path $cniSrc "calico.exe") (Join-Path $cniDst "calico.exe") -Force -ErrorAction Stop
-        Copy-Item (Join-Path $cniSrc "calico-ipam.exe") (Join-Path $cniDst "calico-ipam.exe") -Force -ErrorAction Stop
+        foreach ($aside in @(Get-ChildItem -LiteralPath $cniDst -Filter '*.exe.old-*' -File -ErrorAction Stop)) {
+            $null = & $removeAsideCopy $aside.FullName
+        }
+        $installedCni = @()
+        foreach ($name in @('calico.exe', 'calico-ipam.exe')) {
+            $src = Join-Path $cniSrc $name
+            $dst = Join-Path $cniDst $name
+            $srcHash = (Get-FileHash -LiteralPath $src -Algorithm SHA256 -ErrorAction Stop).Hash
+            if ([System.IO.File]::Exists($dst) -and
+                (Get-FileHash -LiteralPath $dst -Algorithm SHA256 -ErrorAction Stop).Hash -eq $srcHash) {
+                continue
+            }
+            $suffix = [guid]::NewGuid().ToString('N')
+            $staged = "$dst.new-$suffix"
+            Copy-Item -LiteralPath $src -Destination $staged -Force -ErrorAction Stop
+            if ((Get-FileHash -LiteralPath $staged -Algorithm SHA256 -ErrorAction Stop).Hash -ne $srcHash) {
+                Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+                throw "Staged copy of $name does not match its source"
+            }
+            $asidePath = $null
+            if ([System.IO.File]::Exists($dst)) {
+                $asidePath = "$dst.old-$suffix"
+                try {
+                    [System.IO.File]::Move($dst, $asidePath)
+                } catch {
+                    Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+                    throw
+                }
+            }
+            try {
+                [System.IO.File]::Move($staged, $dst)
+            } catch {
+                if ($asidePath) { [System.IO.File]::Move($asidePath, $dst) }
+                Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+                throw
+            }
+            if ($asidePath) { $null = & $removeAsideCopy $asidePath }
+            $installedCni += $name
+        }
     } catch {
         # Windows PowerShell can resume after a statement-terminating cmdlet
         # error at the script entrypoint. Throw makes the whole script fail.
         throw "CNI binary installation failed: $_"
     }
-    Write-Host "Installed CNI binaries to $cniDst"
+    if ($installedCni.Count -gt 0) {
+        Write-Host "Installed CNI binaries to ${cniDst}: $($installedCni -join ', ')"
+    } else {
+        Write-Host "CNI binaries in $cniDst are already current"
+    }
 }
 
 # Install hns-ipv6 hook artifacts on the host filesystem so svchost-hns
