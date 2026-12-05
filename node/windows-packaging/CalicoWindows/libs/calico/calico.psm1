@@ -255,6 +255,119 @@ function Render-CNIConfigTemplate([string]$TemplatePath, [hashtable]$Subs)
     return $rendered
 }
 
+# Move-CalicoFileReplacing atomically renames Source over Destination.
+# On Windows the rename uses POSIX semantics, so readers that opened the
+# destination with delete sharing keep their handle to the old file and do
+# not block the replace; a classic MoveFileEx replace fails with access
+# denied in that case. A reader without delete sharing makes Windows refuse
+# the rename with a sharing violation or access denied; the rename is
+# retried until that reader closes, up to TimeoutSeconds. Any other failure
+# throws at once.
+function Move-CalicoFileReplacing
+{
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [int]$TimeoutSeconds = 30
+    )
+    if ([Environment]::OSVersion.Platform -ne 'Win32NT') {
+        # rename(2) replaces the destination atomically.
+        [System.IO.File]::Move($Source, $Destination, $true)
+        return
+    }
+    if (-not ('Calico.FileReplace.NativeMethods' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+namespace Calico.FileReplace {
+    public static class NativeMethods {
+        const uint DELETE = 0x00010000;
+        const uint SYNCHRONIZE = 0x00100000;
+        const uint FILE_SHARE_ALL = 0x7;
+        const uint OPEN_EXISTING = 3;
+        const int FileRenameInfoEx = 22;
+        const uint FILE_RENAME_FLAG_REPLACE_IF_EXISTS = 0x1;
+        const uint FILE_RENAME_FLAG_POSIX_SEMANTICS = 0x2;
+        const uint MOVEFILE_REPLACE_EXISTING = 0x1;
+        const uint MOVEFILE_WRITE_THROUGH = 0x8;
+        const int ERROR_INVALID_FUNCTION = 1;
+        const int ERROR_NOT_SUPPORTED = 50;
+        const int ERROR_INVALID_PARAMETER = 87;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetFileInformationByHandle(SafeFileHandle file, int infoClass, IntPtr info, uint size);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool MoveFileExW(string existingFileName, string newFileName, uint flags);
+
+        // Returns 0 on success, otherwise the Win32 error code.
+        public static int ReplaceFile(string source, string destination) {
+            int error = PosixRename(source, destination);
+            if (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_FUNCTION) {
+                // Windows or a file system without POSIX rename semantics.
+                if (MoveFileExW(source, destination, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return 0;
+                error = Marshal.GetLastWin32Error();
+            }
+            return error;
+        }
+
+        static int PosixRename(string source, string destination) {
+            using (SafeFileHandle handle = CreateFileW(source, DELETE | SYNCHRONIZE, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero)) {
+                if (handle.IsInvalid) return Marshal.GetLastWin32Error();
+                string target = destination.StartsWith(@"\\?\") ? destination
+                    : destination.StartsWith(@"\\") ? @"\\?\UNC\" + destination.Substring(2)
+                    : @"\\?\" + destination;
+                int nameBytes = target.Length * 2;
+                // FILE_RENAME_INFO: Flags, RootDirectory, FileNameLength, FileName.
+                int nameOffset = IntPtr.Size == 8 ? 20 : 12;
+                int size = nameOffset + nameBytes + 2;
+                IntPtr buffer = Marshal.AllocHGlobal(size);
+                try {
+                    for (int i = 0; i < size; i++) Marshal.WriteByte(buffer, i, 0);
+                    Marshal.WriteInt32(buffer, 0, (int)(FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS));
+                    Marshal.WriteIntPtr(buffer, IntPtr.Size == 8 ? 8 : 4, IntPtr.Zero);
+                    Marshal.WriteInt32(buffer, IntPtr.Size == 8 ? 16 : 8, nameBytes);
+                    Marshal.Copy(target.ToCharArray(), 0, IntPtr.Add(buffer, nameOffset), target.Length);
+                    if (SetFileInformationByHandle(handle, FileRenameInfoEx, buffer, (uint)size)) return 0;
+                    return Marshal.GetLastWin32Error();
+                } finally {
+                    Marshal.FreeHGlobal(buffer);
+                }
+            }
+        }
+    }
+}
+'@ -ErrorAction Stop | Out-Null
+    }
+    $ERROR_ACCESS_DENIED = 5
+    $ERROR_SHARING_VIOLATION = 32
+    $sourcePath = [System.IO.Path]::GetFullPath($Source)
+    $destinationPath = [System.IO.Path]::GetFullPath($Destination)
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ($true) {
+        $code = [Calico.FileReplace.NativeMethods]::ReplaceFile($sourcePath, $destinationPath)
+        if ($code -eq 0) {
+            return
+        }
+        $message = (New-Object System.ComponentModel.Win32Exception($code)).Message
+        # Access denied is also how Windows reports a directory or read-only
+        # file at the destination; only a plain file held open is waited on.
+        $held = ($code -eq $ERROR_SHARING_VIOLATION) -or (
+            ($code -eq $ERROR_ACCESS_DENIED) -and
+            [System.IO.File]::Exists($destinationPath) -and
+            -not ([System.IO.File]::GetAttributes($destinationPath) -band [System.IO.FileAttributes]::ReadOnly))
+        if (-not $held) {
+            throw "Cannot replace ${Destination}: $message (error $code)"
+        }
+        if ([DateTime]::UtcNow -ge $deadline) {
+            throw "Cannot replace ${Destination}: still held open after $TimeoutSeconds seconds: $message (error $code)"
+        }
+        Start-Sleep -Milliseconds 100
+    }
+}
+
 # Write-CNIConfig regenerates the CNI config file from the template at
 # $BaseDir\cni.conf.template, substituting current env-var-derived values.
 # Idempotent: safe to call on every container start to pick up configmap
@@ -277,14 +390,38 @@ function Write-CNIConfig([string]$BaseDir = $baseDir)
     }
     $null = $rendered | ConvertFrom-Json
 
+    $content = [System.Text.Encoding]::ASCII.GetBytes($rendered + [Environment]::NewLine)
+    if ([System.IO.File]::Exists($cniConfFile)) {
+        # Readers such as the container runtime may hold the file; reading
+        # with full sharing never disturbs them.
+        $stream = [System.IO.File]::Open($cniConfFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite,Delete')
+        try {
+            $existing = New-Object byte[] $stream.Length
+            $read = 0
+            while ($read -lt $existing.Length) {
+                $n = $stream.Read($existing, $read, $existing.Length - $read)
+                if ($n -le 0) { break }
+                $read += $n
+            }
+        } finally { $stream.Dispose() }
+        $same = $read -eq $content.Length
+        for ($i = 0; $same -and $i -lt $read; $i++) {
+            if ($existing[$i] -ne $content[$i]) { $same = $false }
+        }
+        if ($same) {
+            Write-Host "CNI configuration is unchanged."
+            return
+        }
+    }
+
     $tmpFile = "$cniConfFile.$PID.tmp"
     try {
-        [System.IO.File]::WriteAllText($tmpFile, $rendered + [Environment]::NewLine, [System.Text.Encoding]::ASCII)
+        [System.IO.File]::WriteAllBytes($tmpFile, $content)
         $tmpInfo = Get-Item -LiteralPath $tmpFile
         if ($tmpInfo.Length -le 0) {
             throw "Rendered CNI configuration temp file is empty."
         }
-        Move-Item -LiteralPath $tmpFile -Destination $cniConfFile -Force -ErrorAction Stop
+        Move-CalicoFileReplacing -Source $tmpFile -Destination $cniConfFile
     } catch {
         Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
         throw

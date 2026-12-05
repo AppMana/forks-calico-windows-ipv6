@@ -240,6 +240,57 @@ Describe 'CNI package installation' {
             [IO.File]::ReadAllText((Join-Path $cniDst $name)) | Should -Be 'new binary'
         }
     }
+
+    It 'skips identical binaries without touching them' {
+        foreach ($name in @('calico.exe','calico-ipam.exe')) {
+            [IO.File]::WriteAllText((Join-Path $cniDst $name), 'new binary')
+        }
+        # Any copy or replace would fail; identical content must not need one.
+        Mock Copy-Item { Write-Error 'The process cannot access the file because it is being used by another process' }
+        $ErrorActionPreference = 'Continue'
+        $output = & { Invoke-Expression $cniInstallBlock.Extent.Text } 6>&1
+        ($output | Out-String) | Should -Match 'already current'
+        Get-ChildItem $cniDst | Where-Object Name -notin @('calico.exe','calico-ipam.exe') | Should -BeNullOrEmpty
+    }
+    It 'removes renamed-aside binaries that nothing is running' {
+        $aside = Join-Path $cniDst ('calico.exe.old-' + [guid]::NewGuid().ToString('N'))
+        [IO.File]::WriteAllText($aside, 'older binary')
+        Invoke-Expression $cniInstallBlock.Extent.Text
+        Test-Path $aside | Should -BeFalse
+    }
+    It 'skips an identical binary while a running CNI process holds it' -Skip:([Environment]::OSVersion.Platform -ne 'Win32NT') {
+        $image = Join-Path $env:SystemRoot 'System32\PING.EXE'
+        foreach ($dir in @($cniSrc, $cniDst)) {
+            Copy-Item $image (Join-Path $dir 'calico.exe') -Force
+            [IO.File]::WriteAllText((Join-Path $dir 'calico-ipam.exe'), 'ipam binary')
+        }
+        $running = Start-Process -FilePath (Join-Path $cniDst 'calico.exe') -ArgumentList '-n','60','127.0.0.1' -WindowStyle Hidden -PassThru
+        try {
+            Start-Sleep -Milliseconds 500
+            $running.HasExited | Should -BeFalse
+            $output = & { Invoke-Expression $cniInstallBlock.Extent.Text } 6>&1
+            ($output | Out-String) | Should -Match 'already current'
+            $running.HasExited | Should -BeFalse
+        } finally { $running | Stop-Process -Force -ErrorAction SilentlyContinue; $running.WaitForExit() }
+    }
+    It 'replaces a changed binary while a running CNI process holds the old one' -Skip:([Environment]::OSVersion.Platform -ne 'Win32NT') {
+        Copy-Item (Join-Path $env:SystemRoot 'System32\PING.EXE') (Join-Path $cniDst 'calico.exe') -Force
+        $running = Start-Process -FilePath (Join-Path $cniDst 'calico.exe') -ArgumentList '-n','60','127.0.0.1' -WindowStyle Hidden -PassThru
+        try {
+            Start-Sleep -Milliseconds 500
+            $running.HasExited | Should -BeFalse
+            $output = & { Invoke-Expression $cniInstallBlock.Extent.Text } 6>&1
+            ($output | Out-String) | Should -Match 'Installed CNI binaries'
+            foreach ($name in @('calico.exe','calico-ipam.exe')) {
+                [IO.File]::ReadAllText((Join-Path $cniDst $name)) | Should -Be 'new binary'
+            }
+            $running.HasExited | Should -BeFalse
+            @(Get-ChildItem $cniDst -Filter 'calico.exe.old-*').Count | Should -Be 1
+        } finally { $running | Stop-Process -Force -ErrorAction SilentlyContinue; $running.WaitForExit() }
+        # The next start removes the aside copy once its process has exited.
+        Invoke-Expression $cniInstallBlock.Extent.Text
+        Get-ChildItem $cniDst -Filter '*.old-*' | Should -BeNullOrEmpty
+    }
 }
 
 Describe 'HNS hook package installation' {
@@ -1611,7 +1662,7 @@ Describe "Write-CNIConfig" {
         [IO.File]::WriteAllText($outFile, $old)
         InModuleScope $script:moduleName -Parameters @{ BaseDir = $baseDir } {
             Mock Build-CNIConfigSubstitutions { @{} }
-            Mock Move-Item { Write-Error 'Cannot create a file when that file already exists' }
+            Mock Move-CalicoFileReplacing { throw 'Cannot create a file when that file already exists' }
             $ErrorActionPreference = 'Continue'
             { Write-CNIConfig -BaseDir $BaseDir } | Should -Throw
         }
@@ -1646,6 +1697,73 @@ Describe "Write-CNIConfig" {
 
         Get-Content -Raw $outFile | Should -Be $old
         (Get-Item $outFile).Length | Should -BeGreaterThan 0
+    }
+
+    It "replaces the config while a reader holds it open with delete sharing" -Skip:([Environment]::OSVersion.Platform -ne 'Win32NT') {
+        $template = Join-Path $baseDir "cni.conf.template"
+        '{"cniVersion":"0.4.0","name":"Calico","type":"calico"}' | Set-Content -Path $template -Encoding ASCII
+        $outFile = Join-Path $confDir "10-calico.conf"
+        [IO.File]::WriteAllText($outFile, '{"name":"old-config"}')
+        $reader = [IO.File]::Open($outFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite,Delete')
+        try {
+            InModuleScope $script:moduleName -Parameters @{ BaseDir = $baseDir } {
+                Mock Build-CNIConfigSubstitutions { @{} }
+                Write-CNIConfig -BaseDir $BaseDir
+            }
+        } finally { $reader.Dispose() }
+        (Get-Content -Raw $outFile | ConvertFrom-Json).name | Should -Be 'Calico'
+        Get-ChildItem $confDir -Filter "*.tmp" | Should -BeNullOrEmpty
+    }
+
+    It "waits for a reader without delete sharing to close, then replaces the config" -Skip:([Environment]::OSVersion.Platform -ne 'Win32NT') {
+        $template = Join-Path $baseDir "cni.conf.template"
+        '{"cniVersion":"0.4.0","name":"Calico","type":"calico"}' | Set-Content -Path $template -Encoding ASCII
+        $outFile = Join-Path $confDir "10-calico.conf"
+        [IO.File]::WriteAllText($outFile, '{"name":"old-config"}')
+        $reader = [IO.File]::Open($outFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        $release = [powershell]::Create().AddScript({ param($h) Start-Sleep -Milliseconds 1500; $h.Dispose() }).AddArgument($reader)
+        $pending = $release.BeginInvoke()
+        try {
+            InModuleScope $script:moduleName -Parameters @{ BaseDir = $baseDir } {
+                Mock Build-CNIConfigSubstitutions { @{} }
+                Write-CNIConfig -BaseDir $BaseDir
+            }
+        } finally { $release.EndInvoke($pending); $release.Dispose(); $reader.Dispose() }
+        (Get-Content -Raw $outFile | ConvertFrom-Json).name | Should -Be 'Calico'
+        Get-ChildItem $confDir -Filter "*.tmp" | Should -BeNullOrEmpty
+    }
+
+    It "leaves an identical config untouched" {
+        $template = Join-Path $baseDir "cni.conf.template"
+        '{"cniVersion":"0.4.0","name":"Calico","type":"calico"}' | Set-Content -Path $template -Encoding ASCII
+        $outFile = Join-Path $confDir "10-calico.conf"
+        InModuleScope $script:moduleName -Parameters @{ BaseDir = $baseDir } {
+            Mock Build-CNIConfigSubstitutions { @{} }
+            Write-CNIConfig -BaseDir $BaseDir
+        }
+        $stamp = [DateTime]::new(2001, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+        (Get-Item $outFile).LastWriteTimeUtc = $stamp
+        InModuleScope $script:moduleName -Parameters @{ BaseDir = $baseDir } {
+            Mock Build-CNIConfigSubstitutions { @{} }
+            Write-CNIConfig -BaseDir $BaseDir
+        }
+        (Get-Item $outFile).LastWriteTimeUtc | Should -Be $stamp
+        Get-ChildItem $confDir -Filter "*.tmp" | Should -BeNullOrEmpty
+    }
+
+    It "fails without retrying when the destination cannot be replaced for another reason" {
+        $template = Join-Path $baseDir "cni.conf.template"
+        '{"cniVersion":"0.4.0","name":"Calico","type":"calico"}' | Set-Content -Path $template -Encoding ASCII
+        # A directory at the config path is not a sharing conflict.
+        New-Item -ItemType Directory -Path (Join-Path $confDir "10-calico.conf") | Out-Null
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        InModuleScope $script:moduleName -Parameters @{ BaseDir = $baseDir } {
+            Mock Build-CNIConfigSubstitutions { @{} }
+            { Write-CNIConfig -BaseDir $BaseDir } | Should -Throw
+        }
+        # The replace waits up to 30 seconds only for a reader to close.
+        $watch.Elapsed.TotalSeconds | Should -BeLessThan 10
+        Get-ChildItem $confDir -Filter "*.tmp" | Should -BeNullOrEmpty
     }
 
     It "rejects empty rendered CNI config" {
