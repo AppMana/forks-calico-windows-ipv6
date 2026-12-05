@@ -81,6 +81,8 @@ type HNSEndpointInfo struct {
 	Name           string
 	VirtualNetwork string
 	IPAddress      net.IP
+	// State is the HNS endpoint lifecycle state (hcsshim EndpointState).
+	State uint16
 }
 
 // HNSNetworkAPI abstracts HNS network operations for testing.

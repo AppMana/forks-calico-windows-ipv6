@@ -29,6 +29,8 @@ type mockHNSEndpointAPI struct {
 	deleteCalls    int
 	attachCalls    int
 	lastCreateJSON string
+	// attachErrors fail the next HostAttach calls in order.
+	attachErrors []error
 }
 
 func newMockHNSEndpointAPI() *mockHNSEndpointAPI {
@@ -68,6 +70,12 @@ func (m *mockHNSEndpointAPI) Create(jsonRequest string) (*HNSEndpointInfo, error
 
 func (m *mockHNSEndpointAPI) HostAttach(endpoint *HNSEndpointInfo, compartmentID uint16) error {
 	m.attachCalls++
+	if len(m.attachErrors) > 0 {
+		err := m.attachErrors[0]
+		m.attachErrors = m.attachErrors[1:]
+		return err
+	}
+	endpoint.State = 3
 	return nil
 }
 
@@ -168,6 +176,7 @@ func TestCreateAndAttachHostEP_ExistingMatchingIP_Reused(t *testing.T) {
 		Name:           "Calico_ep",
 		IPAddress:      net.ParseIP("10.3.16.2"),
 		VirtualNetwork: "net-1",
+		State:          3,
 	}
 
 	ep, err := createAndAttachHostEPWithAPI("Calico_ep", network, subV4, testLogger(), mock)
@@ -281,5 +290,102 @@ func TestCreateAndAttachHostEP_NewEndpoint_AttachedToHost(t *testing.T) {
 	}
 	if mock.attachCalls != 1 {
 		t.Errorf("expected 1 attach call for new endpoint, got %d", mock.attachCalls)
+	}
+}
+
+func hostEndpointTestNetwork() *HNSNetworkInfo {
+	return &HNSNetworkInfo{
+		Id:   "net-1",
+		Name: "Calico",
+		Type: "L2Bridge",
+		Subnets: []HNSSubnet{
+			{AddressPrefix: "10.3.16.0/26", GatewayAddress: "10.3.16.1"},
+		},
+	}
+}
+
+// An interruption between Create and HostAttach leaves an endpoint with the
+// right address and network that has no host vNIC. Reusing it without
+// attaching means no interface ever carries the management IP.
+func TestCreateAndAttachHostEP_ExistingCreatedButUnattached_IsAttached(t *testing.T) {
+	mock := newMockHNSEndpointAPI()
+	mock.endpoints["Calico_ep"] = &HNSEndpointInfo{
+		Id:             "existing-ep-id",
+		Name:           "Calico_ep",
+		IPAddress:      net.ParseIP("10.3.16.2"),
+		VirtualNetwork: "NET-1",
+		State:          1,
+	}
+
+	ep, err := createAndAttachHostEPWithAPI("Calico_ep", hostEndpointTestNetwork(), mustParseCIDR("10.3.16.0/26"), testLogger(), mock)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ep == nil || ep.Id != "existing-ep-id" {
+		t.Fatalf("expected the existing endpoint to be reused, got %+v", ep)
+	}
+	if mock.attachCalls != 1 {
+		t.Errorf("expected 1 attach call for an unattached endpoint, got %d", mock.attachCalls)
+	}
+	if mock.createCalls != 0 || mock.deleteCalls != 0 {
+		t.Errorf("expected no recreate, got %d creates and %d deletes", mock.createCalls, mock.deleteCalls)
+	}
+}
+
+func TestCreateAndAttachHostEP_ExistingAttached_NotReattached(t *testing.T) {
+	for _, state := range []uint16{2, 3} {
+		mock := newMockHNSEndpointAPI()
+		mock.endpoints["Calico_ep"] = &HNSEndpointInfo{
+			Id:             "existing-ep-id",
+			Name:           "Calico_ep",
+			IPAddress:      net.ParseIP("10.3.16.2"),
+			VirtualNetwork: "net-1",
+			State:          state,
+		}
+		if _, err := createAndAttachHostEPWithAPI("Calico_ep", hostEndpointTestNetwork(), mustParseCIDR("10.3.16.0/26"), testLogger(), mock); err != nil {
+			t.Fatalf("state %d: unexpected error: %v", state, err)
+		}
+		if mock.attachCalls != 0 || mock.createCalls != 0 || mock.deleteCalls != 0 {
+			t.Errorf("state %d: expected no changes, got %d attaches, %d creates, %d deletes",
+				state, mock.attachCalls, mock.createCalls, mock.deleteCalls)
+		}
+	}
+}
+
+func TestCreateAndAttachHostEP_UnattachedEndpointThatCannotAttach_IsRecreated(t *testing.T) {
+	for _, state := range []uint16{0, 1, 4, 5, 6} {
+		mock := newMockHNSEndpointAPI()
+		mock.endpoints["Calico_ep"] = &HNSEndpointInfo{
+			Id:             "existing-ep-id",
+			Name:           "Calico_ep",
+			IPAddress:      net.ParseIP("10.3.16.2"),
+			VirtualNetwork: "net-1",
+			State:          state,
+		}
+		mock.attachErrors = []error{fmt.Errorf("attach rejected")}
+
+		ep, err := createAndAttachHostEPWithAPI("Calico_ep", hostEndpointTestNetwork(), mustParseCIDR("10.3.16.0/26"), testLogger(), mock)
+		if err != nil {
+			t.Fatalf("state %d: unexpected error: %v", state, err)
+		}
+		if ep == nil || ep.Id == "existing-ep-id" {
+			t.Fatalf("state %d: expected a recreated endpoint, got %+v", state, ep)
+		}
+		if mock.deleteCalls != 1 || mock.createCalls != 1 || mock.attachCalls != 2 {
+			t.Errorf("state %d: expected 1 delete, 1 create, 2 attaches, got %d, %d, %d",
+				state, mock.deleteCalls, mock.createCalls, mock.attachCalls)
+		}
+	}
+}
+
+func TestCreateAndAttachHostEP_NewEndpointAttachFailure_Fails(t *testing.T) {
+	mock := newMockHNSEndpointAPI()
+	mock.attachErrors = []error{fmt.Errorf("attach rejected")}
+
+	if _, err := createAndAttachHostEPWithAPI("Calico_ep", hostEndpointTestNetwork(), mustParseCIDR("10.3.16.0/26"), testLogger(), mock); err == nil {
+		t.Fatal("expected a failed attach of a new endpoint to fail")
+	}
+	if mock.createCalls != 1 || mock.attachCalls != 1 {
+		t.Errorf("expected 1 create and 1 attach, got %d and %d", mock.createCalls, mock.attachCalls)
 	}
 }
