@@ -137,20 +137,27 @@ type namespaceReferenceAPI interface {
 }
 
 // detachFromNamespace removes an endpoint's reference from an HCN namespace and
-// verifies that the namespace no longer lists it.
+// verifies that the namespace no longer lists it. HCN namespaces do not survive
+// a reboot or the runtime's teardown while endpoints do, so removing the
+// reference can report that the namespace or reference is not found. That is
+// accepted only when the verification confirms the reference is absent.
 func detachFromNamespace(namespaceID, endpointID string, api namespaceReferenceAPI) error {
-	if err := api.removeNamespaceEndpoint(namespaceID, endpointID); err != nil {
-		return err
+	removeErr := api.removeNamespaceEndpoint(namespaceID, endpointID)
+	if removeErr != nil && !api.isNotFound(removeErr) {
+		return removeErr
 	}
 	ids, err := api.namespaceEndpointIDs(namespaceID)
 	if api.isNotFound(err) {
-		return nil // The runtime concurrently removed the entire namespace.
+		return nil // The namespace no longer exists, so it holds no reference.
 	}
 	if err != nil {
 		return err
 	}
 	for _, id := range ids {
 		if strings.EqualFold(id, endpointID) {
+			if removeErr != nil {
+				return fmt.Errorf("endpoint %s remains in namespace %s: %w", endpointID, namespaceID, removeErr)
+			}
 			return fmt.Errorf("endpoint %s remains in namespace %s after detach", endpointID, namespaceID)
 		}
 	}

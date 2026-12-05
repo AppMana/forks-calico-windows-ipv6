@@ -592,8 +592,10 @@ func (realNamespaceReferences) namespaceEndpointIDs(namespaceID string) ([]strin
 	return hcn.GetNamespaceEndpointIds(namespaceID)
 }
 
+// hcn.IsNotFoundError does not recognise the HcnError that HCN returns, with
+// Win32 ERROR_NOT_FOUND, for an operation on a namespace that no longer exists.
 func (realNamespaceReferences) isNotFound(err error) bool {
-	return hcn.IsNotFoundError(err)
+	return hcn.IsNotFoundError(err) || hcn.IsElementNotFoundError(err)
 }
 
 func (realNetworkDeletion) deleteNetwork(networkID string) error {
