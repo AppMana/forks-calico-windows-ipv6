@@ -1058,7 +1058,7 @@ Describe 'L2Bridge startup refreshes RRAS after interface rebinding' {
             $n.Name -eq 'Start-L2BridgeNode'
         }, $true))
         if ($functions.Count -ne 1) { throw 'expected exact production L2Bridge startup function' }
-        foreach ($helper in @('Get-ManagementRouteSnapshot', 'Restore-ManagementRoutes', 'Begin-ManagementRouteTransition', 'Complete-ManagementRouteTransition')) {
+        foreach ($helper in @('Get-ManagementRouteSnapshot', 'Restore-ManagementRoutes', 'Begin-ManagementRouteTransition', 'Complete-ManagementRouteTransition', 'Test-ExternalHostApiPathReady')) {
             $definition = $ast.Find({ param($n)
                 $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $helper
             }, $true)
@@ -1078,7 +1078,18 @@ Describe 'L2Bridge startup refreshes RRAS after interface rebinding' {
         function Get-HnsNetwork {
             if ($script:skipStartup -or $script:bridgeEpoch -gt 0) {
                 [pscustomobject]@{ Name='Calico'; Type='L2Bridge'; ManagementIP='192.0.2.20'; Id=('bridge-' + $script:bridgeEpoch) }
+            } elseif ($script:externalPlaceholder) {
+                [pscustomobject]@{ Name='External'; Type='L2Bridge'; ManagementIP='192.0.2.20'; Id='external' }
             }
+        }
+        function Initialize-RemoteAccessRouting {
+            param($Networks, [switch]$NoStart)
+            $script:rrasBootstraps += ('bridges=' + (@($Networks | ForEach-Object Name) -join ',') + ' nostart=' + [bool]$NoStart + ' restarts=' + $script:rrasRestarts)
+        }
+        function Test-CalicoHostApiPath {
+            param($Server, $Port, $SourceAddress, $TimeoutSeconds)
+            $script:hostPathProbes++
+            [pscustomobject]@{ Ok = $script:hostPathOk; Stage = 'tls'; ElapsedSeconds = 10; Error = 'TLS handshake timeout' }
         }
         function Get-CalicoHnsHookPaths { return @{ InstallDir = $script:hookDirectory } }
         function Get-CimInstance { param($ClassName, $ErrorAction) return @{ LastBootUpTime = $script:bootTime } }
@@ -1103,6 +1114,14 @@ Describe 'L2Bridge startup refreshes RRAS after interface rebinding' {
         $script:hookDirectory = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $env:CONTAINER_SANDBOX_MOUNT_POINT = $null
         $script:skipStartup = $false
+        $script:externalPlaceholder = $false
+        $script:rrasBootstraps = @()
+        $script:hostPathOk = $true
+        $script:hostPathProbes = 0
+        $script:previousServiceHost = $env:KUBERNETES_SERVICE_HOST
+        $env:KUBERNETES_SERVICE_HOST = '198.51.100.1'
+        $script:externalHostPathFailingSince = $null
+        $script:externalHostPathAttempts = 0
         $script:freshBridgeEpoch = $false
         $script:reuseBridge = $false
         $script:rebindReusedBridge = $false
@@ -1135,6 +1154,26 @@ Describe 'L2Bridge startup refreshes RRAS after interface rebinding' {
     AfterEach {
         Remove-Item 'Function:\.\calico-node.exe'
         $env:CONTAINER_SANDBOX_MOUNT_POINT = $script:previousSandbox
+        $env:KUBERNETES_SERVICE_HOST = $script:previousServiceHost
+    }
+    It 'does not run native startup while the External host path is broken' {
+        $script:externalPlaceholder = $true
+        $script:hostPathOk = $false
+        Start-L2BridgeNode | Should -BeFalse
+        Start-L2BridgeNode | Should -BeFalse
+        $script:nativeCalls | Should -Be 0
+        $script:hostPathProbes | Should -Be 2
+        $script:rrasRestarts | Should -Be 0
+        $script:readyEpoch | Should -Be -1
+        $script:hostPathOk = $true
+        Start-L2BridgeNode | Should -BeTrue
+        $script:nativeCalls | Should -Be 1
+    }
+    It 'configures RRAS on the Calico bridge after native startup and before the rebind starts it' {
+        $script:externalPlaceholder = $true
+        Start-L2BridgeNode | Should -BeTrue
+        $script:rrasBootstraps | Should -Be @('bridges=Calico nostart=True restarts=0')
+        $script:rrasRestarts | Should -Be 1
     }
     It 'refreshes RRAS against the final bridge before reporting startup ready' {
         Start-L2BridgeNode | Should -BeTrue
@@ -3731,5 +3770,257 @@ Describe "Get-CalicoHostMirrorArguments" {
         Get-Content (Join-Path $hostRoot 'confd\blocks.ps1') | Should -Be 'rendered'
         Get-Content (Join-Path $hostRoot 'confd\confd-service.ps1') | Should -Be 'new'
         Test-Path (Join-Path $hostRoot 'confd\stale.ps1') | Should -BeFalse
+    }
+}
+
+# ---------------------------------------------------------------------
+# External bootstrap bridge. Until calico-node.exe -startup creates the
+# Calico L2Bridge, the management NIC is bound to the External placeholder.
+# Install-RemoteAccess or an RRAS start in that window binds RRAS to the
+# placeholder's interface. The host path to the API server can also be
+# broken in that window (TLS handshakes to the control plane time out in
+# both directions); -startup then fails after 90s with an IPAM upgrade
+# error that does not name the cause.
+# ---------------------------------------------------------------------
+Describe "Test-CalicoExternalOnlyBridge" {
+    It "is true when the External L2Bridge is the only bridge" {
+        Test-CalicoExternalOnlyBridge -Networks @(
+            [pscustomobject]@{ Name = 'nat'; Type = 'NAT' },
+            [pscustomobject]@{ Name = 'External'; Type = 'L2Bridge' }) | Should -BeTrue
+    }
+    It "is false once the Calico L2Bridge exists" {
+        Test-CalicoExternalOnlyBridge -Networks @(
+            [pscustomobject]@{ Name = 'External'; Type = 'L2Bridge' },
+            [pscustomobject]@{ Name = 'Calico'; Type = 'L2Bridge' }) | Should -BeFalse
+        Test-CalicoExternalOnlyBridge -Networks @([pscustomobject]@{ Name = 'Calico'; Type = 'L2Bridge' }) | Should -BeFalse
+    }
+    It "is false without an External L2Bridge" {
+        Test-CalicoExternalOnlyBridge -Networks @() | Should -BeFalse
+        Test-CalicoExternalOnlyBridge -Networks $null | Should -BeFalse
+        Test-CalicoExternalOnlyBridge -Networks @([pscustomobject]@{ Name = 'External'; Type = 'Overlay' }) | Should -BeFalse
+    }
+}
+
+Describe "Test-CalicoHostApiPath" {
+    BeforeAll {
+        $rsa = [System.Security.Cryptography.RSA]::Create(2048)
+        $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=127.0.0.1', $rsa,
+            [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        $selfSigned = $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddMinutes(-5), [DateTimeOffset]::UtcNow.AddHours(1))
+        $script:serverCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+            $selfSigned.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx), [string]$null,
+            [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable)
+
+        function Start-TestApiServer([string]$Mode) {
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $listener.Start()
+            $ps = [powershell]::Create()
+            $null = $ps.AddScript({
+                param($listener, $cert, $mode)
+                try { $client = $listener.AcceptTcpClient() } catch { return }
+                try {
+                    if ($mode -eq 'tls') {
+                        $ssl = [System.Net.Security.SslStream]::new($client.GetStream(), $false)
+                        $ssl.AuthenticateAsServer($cert, $false, [System.Security.Authentication.SslProtocols]::Tls12, $false)
+                        $ssl.Dispose()
+                    } elseif ($mode -eq 'silent') {
+                        Start-Sleep -Seconds 5
+                    } elseif ($mode -eq 'reset') {
+                        $client.Client.LingerState = [System.Net.Sockets.LingerOption]::new($true, 0)
+                    }
+                } catch {} finally { $client.Close() }
+            }).AddArgument($listener).AddArgument($script:serverCert).AddArgument($Mode)
+            [pscustomobject]@{ Listener = $listener; PowerShell = $ps; Handle = $ps.BeginInvoke(); Port = $listener.LocalEndpoint.Port }
+        }
+        function Stop-TestApiServer($Server) {
+            $Server.Listener.Stop()
+            try { $Server.PowerShell.EndInvoke($Server.Handle) } catch {}
+            $Server.PowerShell.Dispose()
+        }
+    }
+
+    It "completes a TLS handshake from the source address without trusting the certificate" {
+        $server = Start-TestApiServer 'tls'
+        try {
+            $r = Test-CalicoHostApiPath -Server '127.0.0.1' -Port $server.Port -SourceAddress '127.0.0.1' -TimeoutSeconds 5
+        } finally { Stop-TestApiServer $server }
+        $r.Ok | Should -BeTrue
+        $r.Stage | Should -Be 'ok'
+    }
+
+    It "fails at the tls stage within the timeout when the server accepts TCP but never answers the handshake" {
+        $server = Start-TestApiServer 'silent'
+        try {
+            $r = Test-CalicoHostApiPath -Server '127.0.0.1' -Port $server.Port -SourceAddress '127.0.0.1' -TimeoutSeconds 1
+        } finally { Stop-TestApiServer $server }
+        $r.Ok | Should -BeFalse
+        $r.Stage | Should -Be 'tls'
+        $r.ElapsedSeconds | Should -BeLessThan 4
+        $r.Error | Should -Not -BeNullOrEmpty
+    }
+
+    It "fails at the tls stage when the server resets the connection" {
+        $server = Start-TestApiServer 'reset'
+        try {
+            $r = Test-CalicoHostApiPath -Server '127.0.0.1' -Port $server.Port -SourceAddress '127.0.0.1' -TimeoutSeconds 5
+        } finally { Stop-TestApiServer $server }
+        $r.Ok | Should -BeFalse
+        $r.Stage | Should -Be 'tls'
+    }
+
+    It "fails at the connect stage when nothing listens" {
+        $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $probe.Start(); $port = $probe.LocalEndpoint.Port; $probe.Stop()
+        $r = Test-CalicoHostApiPath -Server '127.0.0.1' -Port $port -SourceAddress '127.0.0.1' -TimeoutSeconds 2
+        $r.Ok | Should -BeFalse
+        $r.Stage | Should -Be 'connect'
+    }
+
+    It "fails at the bind stage when the source address is not on this host" {
+        $r = Test-CalicoHostApiPath -Server '127.0.0.1' -Port 443 -SourceAddress '192.0.2.123' -TimeoutSeconds 2
+        $r.Ok | Should -BeFalse
+        $r.Stage | Should -Be 'bind'
+    }
+}
+
+Describe "node-service External bootstrap bridge" {
+    BeforeAll {
+        $text = Get-Content "$PSScriptRoot/../CalicoWindows/node/node-service.ps1" -Raw
+        $script:nodeServiceExternal = $text
+        $tokens = $null; $parseErrors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$parseErrors)
+        if ($parseErrors.Count) { throw 'node-service parse failed' }
+        $script:externalAst = $ast
+        foreach ($name in 'Initialize-RemoteAccessRouting', 'Test-ExternalHostApiPathReady') {
+            $functions = @($ast.FindAll({ param($n)
+                $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name
+            }, $true))
+            if ($functions.Count -ne 1) { throw "expected production $name" }
+            Invoke-Expression $functions[0].Extent.Text
+        }
+        function Get-Service { param($Name, $ErrorAction) $script:service }
+        function Test-RRASRoutingConfigured { $script:routingConfigured }
+        function Install-RemoteAccess { param($VpnType, [switch]$PassThru, $ErrorAction) $script:calls += "install:$VpnType"; $script:service.StartType = 'Manual'; $script:routingConfigured = $true }
+        function Set-Service { param($Name, $StartupType, $ErrorAction) $script:calls += "startup:$StartupType"; $script:service.StartType = $StartupType }
+        function Start-Service { param($Name, $ErrorAction) $script:calls += 'start'; $script:service.Status = 'Running' }
+        function Test-CalicoHostApiPath { param($Server, $Port, $SourceAddress, $TimeoutSeconds) $script:probes += "${SourceAddress}->${Server}:$Port"; $script:probe }
+        function Write-Host { param($Object) $script:log += "$Object" }
+        $script:externalOnly = @([pscustomobject]@{ Name = 'External'; Type = 'L2Bridge' })
+        $script:calicoUp = @([pscustomobject]@{ Name = 'Calico'; Type = 'L2Bridge' })
+    }
+    BeforeEach {
+        $script:service = [pscustomobject]@{ Name = 'RemoteAccess'; StartType = 'Disabled'; Status = 'Stopped' }
+        $script:routingConfigured = $false
+        $script:calls = @(); $script:probes = @(); $script:log = @()
+        $script:probe = [pscustomobject]@{ Ok = $true; Stage = 'ok'; ElapsedSeconds = 0.01; Error = $null }
+        $script:externalHostPathFailingSince = $null
+        $script:externalHostPathAttempts = 0
+        $env:KUBERNETES_SERVICE_HOST = '198.51.100.1'
+        $env:KUBERNETES_SERVICE_PORT = '443'
+        $script:t = [DateTime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+    }
+    AfterAll {
+        Remove-Item Env:\KUBERNETES_SERVICE_HOST, Env:\KUBERNETES_SERVICE_PORT -ErrorAction SilentlyContinue
+    }
+
+    It "neither installs nor starts RRAS while External is the only bridge" {
+        Initialize-RemoteAccessRouting -Networks $script:externalOnly
+        $script:calls | Should -HaveCount 0
+        ($script:log -join "`n") | Should -Match 'External'
+    }
+
+    It "does not start a configured but stopped RRAS while External is the only bridge" {
+        $script:service.StartType = 'Automatic'; $script:routingConfigured = $true
+        Initialize-RemoteAccessRouting -Networks $script:externalOnly
+        $script:calls | Should -HaveCount 0
+    }
+
+    It "installs LAN routing and starts RRAS once the Calico bridge exists" {
+        Initialize-RemoteAccessRouting -Networks $script:calicoUp
+        $script:calls | Should -Be @('install:RoutingOnly', 'startup:Automatic', 'start')
+    }
+
+    It "installs LAN routing but leaves the start to the RRAS rebind with -NoStart" {
+        Initialize-RemoteAccessRouting -Networks $script:calicoUp -NoStart
+        $script:calls | Should -Be @('install:RoutingOnly', 'startup:Automatic')
+    }
+
+    It "has no Install-RemoteAccess outside Initialize-RemoteAccessRouting" {
+        $outside = @($script:externalAst.FindAll({ param($n)
+            $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Install-RemoteAccess'
+        }, $true) | Where-Object {
+            $p = $_.Parent
+            while ($p -and -not ($p -is [System.Management.Automation.Language.FunctionDefinitionAst])) { $p = $p.Parent }
+            -not $p -or $p.Name -ne 'Initialize-RemoteAccessRouting'
+        })
+        $outside | Should -HaveCount 0
+    }
+
+    It "bootstraps RRAS from the windows-bgp startup block with the current HNS networks" {
+        $script:nodeServiceExternal | Should -Match 'Initialize-RemoteAccessRouting -Networks \(Get-HnsNetwork\)'
+    }
+
+    It "configures RRAS after -startup removes External and before the RRAS rebind" {
+        $start = @($script:externalAst.FindAll({ param($n)
+            $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Start-L2BridgeNode'
+        }, $true))[0].Body.Extent.Text
+        $startup = $start.IndexOf('.\calico-node.exe -startup')
+        $removal = $start.IndexOf('Removing leftover External L2Bridge')
+        $bootstrap = $start.IndexOf('Initialize-RemoteAccessRouting -Networks (Get-HnsNetwork) -NoStart')
+        $rebind = $start.IndexOf('Restart-CalicoRemoteAccess')
+        $bootstrap | Should -BeGreaterThan $removal
+        $removal | Should -BeGreaterThan $startup
+        $rebind | Should -BeGreaterThan $bootstrap
+    }
+
+    It "lets -startup run when the host path answers on External" {
+        Test-ExternalHostApiPathReady -Networks $script:externalOnly -ManagementIP '192.0.2.20' -Now $script:t | Should -BeTrue
+        $script:probes | Should -Be @('192.0.2.20->198.51.100.1:443')
+    }
+
+    It "does not probe once the Calico bridge exists" {
+        Test-ExternalHostApiPathReady -Networks $script:calicoUp -ManagementIP '192.0.2.20' -Now $script:t | Should -BeTrue
+        $script:probes | Should -HaveCount 0
+    }
+
+    It "logs a clear host path failure with attempts and duration instead of running -startup" {
+        $script:probe = [pscustomobject]@{ Ok = $false; Stage = 'tls'; ElapsedSeconds = 10.0; Error = 'Unable to read data from the transport connection' }
+        Test-ExternalHostApiPathReady -Networks $script:externalOnly -ManagementIP '192.0.2.20' -Now $script:t | Should -BeFalse
+        Test-ExternalHostApiPathReady -Networks $script:externalOnly -ManagementIP '192.0.2.20' -Now $script:t.AddSeconds(125) | Should -BeFalse
+        $last = $script:log[-1]
+        $last | Should -Match '^ERROR: '
+        $last | Should -Match 'External'
+        $last | Should -Match ([regex]::Escape('192.0.2.20'))
+        $last | Should -Match ([regex]::Escape('198.51.100.1:443'))
+        $last | Should -Match 'tls'
+        $last | Should -Match 'attempt 2'
+        $last | Should -Match '125s'
+        $last | Should -Match 'Unable to read data from the transport connection'
+        $last | Should -Match 'calico-node.exe -startup'
+    }
+
+    It "logs the recovery and resets the failure count when the host path answers again" {
+        $script:probe = [pscustomobject]@{ Ok = $false; Stage = 'tls'; ElapsedSeconds = 10.0; Error = 'timeout' }
+        Test-ExternalHostApiPathReady -Networks $script:externalOnly -ManagementIP '192.0.2.20' -Now $script:t | Should -BeFalse
+        $script:probe = [pscustomobject]@{ Ok = $true; Stage = 'ok'; ElapsedSeconds = 0.02; Error = $null }
+        Test-ExternalHostApiPathReady -Networks $script:externalOnly -ManagementIP '192.0.2.20' -Now $script:t.AddSeconds(60) | Should -BeTrue
+        $script:log[-1] | Should -Match 'recovered after 60s'
+        $script:externalHostPathAttempts | Should -Be 0
+        $script:externalHostPathFailingSince | Should -BeNullOrEmpty
+    }
+
+    It "does not gate without the in-cluster API address" {
+        Remove-Item Env:\KUBERNETES_SERVICE_HOST
+        Test-ExternalHostApiPathReady -Networks $script:externalOnly -ManagementIP '192.0.2.20' -Now $script:t | Should -BeTrue
+        $script:probes | Should -HaveCount 0
+    }
+
+    It "checks the host path before -startup in Start-L2BridgeNode and fails the attempt" {
+        $start = @($script:externalAst.FindAll({ param($n)
+            $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Start-L2BridgeNode'
+        }, $true))[0].Body.Extent.Text
+        $gate = $start.IndexOf('if (-not (Test-ExternalHostApiPathReady -Networks (Get-HnsNetwork) -ManagementIP $expectedV4)) { return $false }')
+        $gate | Should -BeGreaterThan 0
+        $start.IndexOf('.\calico-node.exe -startup') | Should -BeGreaterThan $gate
     }
 }

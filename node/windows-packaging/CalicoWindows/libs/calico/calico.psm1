@@ -1387,6 +1387,75 @@ function Test-RRASRoutingConfigured
     return $null
 }
 
+# Test-CalicoExternalOnlyBridge is $true while the External bootstrap
+# placeholder is the only L2Bridge: the management NIC is bound to it until
+# calico-node.exe -startup creates the Calico L2Bridge and removes External.
+function Test-CalicoExternalOnlyBridge
+{
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param($Networks)
+    $bridges = @($Networks | Where-Object { $null -ne $_ -and $_.Type -eq 'L2Bridge' })
+    $external = @($bridges | Where-Object { $_.Name -eq 'External' })
+    $calico = @($bridges | Where-Object { $_.Name -eq 'Calico' })
+    return ($external.Count -gt 0 -and $calico.Count -eq 0)
+}
+
+# Test-CalicoHostApiPath completes a TLS handshake with the API server from
+# SourceAddress on the host network stack. It proves the transport path only:
+# the server certificate is not validated and nothing is sent after the
+# handshake. Everything runs on the calling thread so the certificate
+# callback works in Windows PowerShell 5.1. Stage names where it failed:
+# bind, connect or tls; ok on success.
+function Test-CalicoHostApiPath
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Server,
+        [Parameter(Mandatory = $true)][int]$Port,
+        [Parameter(Mandatory = $true)][string]$SourceAddress,
+        [int]$TimeoutSeconds = 10
+    )
+    $timeoutMs = $TimeoutSeconds * 1000
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $stage = 'bind'
+    $socket = $null
+    $ssl = $null
+    try {
+        $source = [System.Net.IPAddress]::Parse($SourceAddress)
+        $socket = New-Object System.Net.Sockets.Socket($source.AddressFamily, [System.Net.Sockets.SocketType]::Stream, [System.Net.Sockets.ProtocolType]::Tcp)
+        $socket.Bind((New-Object System.Net.IPEndPoint($source, 0)))
+        $stage = 'connect'
+        $pending = $socket.BeginConnect([System.Net.IPAddress]::Parse($Server), $Port, $null, $null)
+        if (-not $pending.AsyncWaitHandle.WaitOne($timeoutMs)) {
+            throw ("TCP connect timed out after " + $TimeoutSeconds + "s")
+        }
+        $socket.EndConnect($pending)
+        $stage = 'tls'
+        $socket.ReceiveTimeout = $timeoutMs
+        $socket.SendTimeout = $timeoutMs
+        $stream = New-Object System.Net.Sockets.NetworkStream($socket, $true)
+        $stream.ReadTimeout = $timeoutMs
+        $stream.WriteTimeout = $timeoutMs
+        $anyCertificate = [System.Net.Security.RemoteCertificateValidationCallback] { param($origin, $certificate, $chain, $policyErrors) $true }
+        $ssl = New-Object System.Net.Security.SslStream($stream, $false, $anyCertificate)
+        $protocols = [System.Security.Authentication.SslProtocols]::Tls12
+        if ([enum]::GetNames([System.Security.Authentication.SslProtocols]) -contains 'Tls13') {
+            $protocols = $protocols -bor [System.Security.Authentication.SslProtocols]::Tls13
+        }
+        $ssl.AuthenticateAsClient($Server, $null, $protocols, $false)
+        $stage = 'ok'
+        return [pscustomobject]@{ Ok = $true; Stage = $stage; ElapsedSeconds = $stopwatch.Elapsed.TotalSeconds; Error = $null }
+    } catch {
+        $e = $_.Exception
+        while ($e.InnerException) { $e = $e.InnerException }
+        return [pscustomobject]@{ Ok = $false; Stage = $stage; ElapsedSeconds = $stopwatch.Elapsed.TotalSeconds; Error = $e.Message }
+    } finally {
+        if ($ssl) { $ssl.Dispose() }
+        if ($socket) { $socket.Dispose() }
+    }
+}
+
 function Test-IsCalicoManagedVMSwitch
 {
     [CmdletBinding()]

@@ -1119,6 +1119,81 @@ function Initialize-L2BridgeBootstrapNetwork()
     return $mgmtIP
 }
 
+# Initialize-RemoteAccessRouting bootstraps RRAS LAN routing if it is not
+# configured yet. The Windows feature install (Routing + RemoteAccess + RSAT)
+# gives us the bits, but Install-RemoteAccess -VpnType RoutingOnly is the
+# step that flips the RemoteAccess service from Disabled -> Manual and
+# enables LAN routing. Without it, confd's Add-BgpRouter / Add-BgpPeer fail
+# silently with 'LAN Routing not configured' and the node never advertises
+# its pod /26 over BGP; Linux backends can't return SYN-ACK to Windows pods.
+# Idempotent: returns instantly if already configured.
+#
+# While the External bootstrap placeholder is the only bridge, RRAS would
+# bind to the placeholder's interface, so nothing is installed or started;
+# Start-L2BridgeNode calls this again once -startup has created the Calico
+# bridge and removed External. -NoStart leaves the start to the RRAS rebind
+# that follows there.
+function Initialize-RemoteAccessRouting()
+{
+    param($Networks, [switch]$NoStart)
+    if (Test-CalicoExternalOnlyBridge -Networks $Networks) {
+        Write-Host "Deferring RRAS bootstrap: the External bootstrap placeholder is the only bridge; RRAS is configured and started on the Calico bridge after calico-node.exe -startup"
+        return
+    }
+    try {
+        $svc = Get-Service -Name RemoteAccess -ErrorAction Stop
+        $routingConfigured = Test-RRASRoutingConfigured
+        if (Test-RRASNeedsBootstrap -Service $svc -RoutingConfigured $routingConfigured) {
+            Write-Host "RRAS LAN routing not configured; running Install-RemoteAccess -VpnType RoutingOnly"
+            Install-RemoteAccess -VpnType RoutingOnly -PassThru -ErrorAction Stop | Out-Null
+        }
+        if ((Get-Service -Name RemoteAccess).StartType -ne 'Automatic') {
+            Set-Service -Name RemoteAccess -StartupType Automatic -ErrorAction SilentlyContinue
+        }
+        if (-not $NoStart -and (Get-Service -Name RemoteAccess).Status -ne 'Running') {
+            Start-Service RemoteAccess -ErrorAction Stop
+        }
+    } catch {
+        Write-Host ("WARNING: RRAS bootstrap failed: " + $_.Exception.Message + ". confd's Add-BgpRouter will fail; pod->ClusterIP TCP from this node's pods will time out.")
+    }
+}
+
+# Test-ExternalHostApiPathReady checks, while the External bootstrap
+# placeholder is the only bridge, that the host reaches the API server
+# calico-node.exe -startup will use (TLS from the management IP). When the
+# host path is broken there, -startup fails after 90s with an IPAM upgrade
+# error that does not name the cause; this logs the cause instead and
+# returns $false so the attempt is not made until the host path answers.
+$script:externalHostPathFailingSince = $null
+$script:externalHostPathAttempts = 0
+function Test-ExternalHostApiPathReady()
+{
+    param($Networks, [string]$ManagementIP, [datetime]$Now = [DateTime]::UtcNow)
+    if (-not (Test-CalicoExternalOnlyBridge -Networks $Networks)) { return $true }
+    if ([string]::IsNullOrEmpty($env:KUBERNETES_SERVICE_HOST) -or [string]::IsNullOrEmpty($ManagementIP)) { return $true }
+    $port = 443
+    if (-not [string]::IsNullOrEmpty($env:KUBERNETES_SERVICE_PORT)) { $port = [int]$env:KUBERNETES_SERVICE_PORT }
+    $target = $env:KUBERNETES_SERVICE_HOST + ':' + $port
+    $result = Test-CalicoHostApiPath -Server $env:KUBERNETES_SERVICE_HOST -Port $port -SourceAddress $ManagementIP -TimeoutSeconds 10
+    if ($result.Ok) {
+        if ($null -ne $script:externalHostPathFailingSince) {
+            $down = [int]($Now - $script:externalHostPathFailingSince).TotalSeconds
+            Write-Host ("Host path to the Kubernetes API recovered after " + $down + "s (" + $script:externalHostPathAttempts + " failed checks): TLS to " + $target + " from " + $ManagementIP + " completed on the External bootstrap bridge")
+        }
+        $script:externalHostPathFailingSince = $null
+        $script:externalHostPathAttempts = 0
+        return $true
+    }
+    if ($null -eq $script:externalHostPathFailingSince) { $script:externalHostPathFailingSince = $Now }
+    $script:externalHostPathAttempts++
+    $failing = [int]($Now - $script:externalHostPathFailingSince).TotalSeconds
+    Write-Host ("ERROR: host path to the Kubernetes API is broken while the External bootstrap placeholder is the only bridge: TLS to " + $target +
+        " from " + $ManagementIP + " failed at the " + $result.Stage + " stage after " + [math]::Round($result.ElapsedSeconds, 1) + "s (attempt " +
+        $script:externalHostPathAttempts + ", failing for " + $failing + "s): " + $result.Error +
+        ". Not running calico-node.exe -startup until the host path answers.")
+    return $false
+}
+
 # Start-OverlayNode runs upstream's per-kubelet initialisation for vxlan:
 # calico-node.exe -startup creates the Calico Overlay and writes the node
 # configuration. Returns $true once it succeeds.
@@ -1237,6 +1312,7 @@ function Start-L2BridgeNode()
         $managementIndicesBeforeStartup = @(Get-NetIPAddress -IPAddress $expectedV4 -ErrorAction Stop |
             Select-Object -ExpandProperty InterfaceIndex -Unique)
     } catch {}
+    if (-not (Test-ExternalHostApiPathReady -Networks (Get-HnsNetwork) -ManagementIP $expectedV4)) { return $false }
     Begin-ManagementRouteTransition
     .\calico-node.exe -startup | Out-Host
     if ($LastExitCode -NE 0) {
@@ -1270,6 +1346,9 @@ function Start-L2BridgeNode()
     Apply-WeakHost
     Clear-JunkNDP
     Complete-ManagementRouteTransition
+    # LAN routing deferred while External was the only bridge is configured
+    # now; the rebind below starts RRAS on the Calico bridge.
+    Initialize-RemoteAccessRouting -Networks (Get-HnsNetwork) -NoStart
     # RRAS must observe the FINAL bridge, not the External bootstrap NIC.
     # Restarting before -startup leaves connected BGP peers with an empty
     # learned-route table after HNS rebinds the management adapter. Do this
@@ -1445,34 +1524,9 @@ if ($env:CALICO_NETWORKING_BACKEND -EQ "windows-bgp" -OR $env:CALICO_NETWORKING_
     }
 
     if ($env:CALICO_NETWORKING_BACKEND -EQ "windows-bgp") {
-        # Bootstrap RRAS LAN routing if it's not configured yet. The
-        # Windows feature install (Routing + RemoteAccess + RSAT) gives
-        # us the bits, but Install-RemoteAccess -VpnType RoutingOnly is
-        # the step that actually flips the RemoteAccess service from
-        # Disabled -> Manual + enables LAN routing. Without it,
-        # confd's Add-BgpRouter / Add-BgpPeer fail silently with
-        # 'LAN Routing not configured' and the node never advertises
-        # its pod /26 over BGP — Linux backends can't return SYN-ACK
-        # to Windows pods, and every Windows-pod -> ClusterIP TCP
-        # times out (the SYN reaches the backend, the SYN-ACK is
-        # black-holed). Idempotent: returns instantly if already
-        # configured. Safe to run on every container start.
-        try {
-            $svc = Get-Service -Name RemoteAccess -ErrorAction Stop
-            $routingConfigured = Test-RRASRoutingConfigured
-            if (Test-RRASNeedsBootstrap -Service $svc -RoutingConfigured $routingConfigured) {
-                Write-Host "RRAS LAN routing not configured; running Install-RemoteAccess -VpnType RoutingOnly"
-                Install-RemoteAccess -VpnType RoutingOnly -PassThru -ErrorAction Stop | Out-Null
-            }
-            if ((Get-Service -Name RemoteAccess).StartType -ne 'Automatic') {
-                Set-Service -Name RemoteAccess -StartupType Automatic -ErrorAction SilentlyContinue
-            }
-            if ((Get-Service -Name RemoteAccess).Status -ne 'Running') {
-                Start-Service RemoteAccess -ErrorAction Stop
-            }
-        } catch {
-            Write-Host ("WARNING: RRAS bootstrap failed: " + $_.Exception.Message + ". confd's Add-BgpRouter will fail; pod->ClusterIP TCP from this node's pods will time out.")
-        }
+        # Deferred while the External bootstrap placeholder is the only
+        # bridge; see Initialize-RemoteAccessRouting.
+        Initialize-RemoteAccessRouting -Networks (Get-HnsNetwork)
 
         # Start-L2BridgeNode refreshes RRAS after the final HNS interface
         # rebind. Restarting here would only bind the bootstrap interface.
