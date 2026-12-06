@@ -5,7 +5,6 @@ package hnsaudit
 import (
 	"context"
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -151,10 +150,4 @@ func ReportHostEndpointRefusal(ctx context.Context, client kubernetes.Interface,
 		return fmt.Errorf("report host endpoint refusal: %w", err)
 	}
 	return nil
-}
-
-// ReportAll relays the deletion records and the host endpoint refusal. Each is
-// reported regardless of the other failing, and both failures are returned.
-func ReportAll(ctx context.Context, client kubernetes.Interface, nodeName, statePath string) error {
-	return errors.Join(Report(ctx, client, nodeName, statePath), ReportHostEndpointRefusal(ctx, client, nodeName))
 }
