@@ -1064,7 +1064,6 @@ func hcsshimEndpointToInfo(ep *hcsshim.HNSEndpoint) *HNSEndpointInfo {
 		Name:           ep.Name,
 		VirtualNetwork: ep.VirtualNetwork,
 		IPAddress:      ep.IPAddress,
-		State:          uint16(ep.State),
 	}
 }
 

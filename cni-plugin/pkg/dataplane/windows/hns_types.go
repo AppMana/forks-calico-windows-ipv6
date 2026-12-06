@@ -81,8 +81,6 @@ type HNSEndpointInfo struct {
 	Name           string
 	VirtualNetwork string
 	IPAddress      net.IP
-	// State is the HNS endpoint lifecycle state (hcsshim EndpointState).
-	State uint16
 }
 
 // HNSNetworkAPI abstracts HNS network operations for testing.
@@ -794,25 +792,11 @@ func unwrapVSwitchAdapterName(name string) string {
 	return name
 }
 
-// HNS endpoint lifecycle states (hcsshim EndpointState).
-const (
-	hnsEndpointAttached        uint16 = 2
-	hnsEndpointAttachedSharing uint16 = 3
-)
-
-// hnsEndpointIsAttached reports whether an endpoint is attached to a
-// compartment. Every other state, including Created, has no vNIC.
-func hnsEndpointIsAttached(endpoint *HNSEndpointInfo) bool {
-	return endpoint.State == hnsEndpointAttached || endpoint.State == hnsEndpointAttachedSharing
-}
-
-// createAndAttachHostEPWithAPI creates (or reuses) the host endpoint on an HNS
-// network and makes sure it is attached to the host compartment. An endpoint
-// left created but unattached, for example by an interruption between Create
-// and HostAttach, is attached; if that fails it is deleted and recreated.
+// createAndAttachHostEPWithAPI creates (or reuses) the host endpoint on an HNS network.
 func createAndAttachHostEPWithAPI(epName string, hnsNetwork *HNSNetworkInfo, subNet *net.IPNet, logger *logrus.Entry, api HNSEndpointAPI) (*HNSEndpointInfo, error) {
 	var err error
 	endpointAddress := getNthIP(subNet, 2)
+	attachEndpoint := true
 
 	hnsEndpoint, _ := api.GetByName(epName)
 	if hnsEndpoint != nil {
@@ -824,20 +808,7 @@ func createAndAttachHostEPWithAPI(epName string, hnsNetwork *HNSNetworkInfo, sub
 			logger.Infof("Deleted stale bridge endpoint [%v]", epName)
 			hnsEndpoint = nil
 		} else if strings.ToUpper(hnsEndpoint.VirtualNetwork) == strings.ToUpper(hnsNetwork.Id) {
-			if hnsEndpointIsAttached(hnsEndpoint) {
-				return hnsEndpoint, nil
-			}
-			logger.Infof("Bridge endpoint [%v] exists in state %d without a host attachment; attaching it", epName, hnsEndpoint.State)
-			if err = api.HostAttach(hnsEndpoint, 1); err == nil {
-				logger.Infof("Attached bridge endpoint [%v] to host", epName)
-				return hnsEndpoint, nil
-			}
-			logger.Warnf("Unable to hot attach existing bridge endpoint [%v], recreating it: %v", epName, err)
-			if err = api.Delete(hnsEndpoint); err != nil {
-				logger.Errorf("Unable to delete unattached bridge endpoint [%v], error: %v", epName, err)
-				return nil, err
-			}
-			hnsEndpoint = nil
+			attachEndpoint = false
 		} else {
 			logger.Errorf("HnsEndpoint virtual network %s not matching ID %s",
 				hnsEndpoint.VirtualNetwork, hnsNetwork.Id)
@@ -872,12 +843,14 @@ func createAndAttachHostEPWithAPI(epName string, hnsNetwork *HNSNetworkInfo, sub
 		logger.Infof("Created bridge endpoint [%v] as %+v", epName, hnsEndpoint)
 	}
 
-	if err = api.HostAttach(hnsEndpoint, 1); err != nil {
-		logger.Errorf("Unable to hot attach bridge endpoint [%v] to host compartment, error: %v", epName, err)
-		return nil, err
+	if attachEndpoint {
+		if err = api.HostAttach(hnsEndpoint, 1); err != nil {
+			logger.Errorf("Unable to hot attach bridge endpoint [%v] to host compartment, error: %v", epName, err)
+			return nil, err
+		}
+		logger.Infof("Attached bridge endpoint [%v] to host", epName)
 	}
-	logger.Infof("Attached bridge endpoint [%v] to host", epName)
-	return hnsEndpoint, nil
+	return hnsEndpoint, err
 }
 
 // filterIPAMPools filters out IPv6 pools (which HNS rejects in OutBoundNAT)
