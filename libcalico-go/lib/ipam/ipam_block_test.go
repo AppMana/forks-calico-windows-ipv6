@@ -456,3 +456,65 @@ var _ = Describe("Block garbage collection", func() {
 	})
 
 })
+
+var _ = Describe("Ensuring host reserved addresses in an existing block", func() {
+	rsvd := &HostReservedAttr{StartOfBlock: 3, EndOfBlock: 1, Handle: WindowsReservedHandle, Note: "windows host rsvd"}
+
+	reservedOrdinals := func(b *testBlock) []int {
+		ords := []int{}
+		for o, idx := range b.Allocations {
+			if idx != nil && b.Attributes[*idx].HandleID != nil && *b.Attributes[*idx].HandleID == WindowsReservedHandle {
+				ords = append(ords, o)
+			}
+		}
+		return ords
+	}
+
+	It("reserves the first three and the last address of a block that lacks them, keeping its pods", func() {
+		b := makeTestBlock()
+		b.allocate([]int{5, 6}, "k8s-pod-network.pod")
+		changed, err := b.ensureHostReserved(rsvd)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(changed).To(BeTrue())
+		Expect(reservedOrdinals(b)).To(Equal([]int{0, 1, 2, 255}))
+		Expect(b.allocatedOrdinals()).To(Equal([]int{0, 1, 2, 5, 6, 255}))
+		Expect(b.Unallocated).NotTo(ContainElements(0, 1, 2, 255))
+		Expect(b.Unallocated).To(HaveLen(250))
+		Expect(b.empty()).To(BeFalse())
+		b.validate()
+	})
+
+	It("changes nothing in a block created with the reservation", func() {
+		_, blockNet, err := cnet.ParseCIDR("100.64.0.0/24")
+		Expect(err).NotTo(HaveOccurred())
+		b := &testBlock{allocationBlock: newBlock(*blockNet, rsvd)}
+		before := len(b.Attributes)
+		changed, err := b.ensureHostReserved(rsvd)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(changed).To(BeFalse())
+		Expect(b.Attributes).To(HaveLen(before))
+		Expect(reservedOrdinals(b)).To(Equal([]int{0, 1, 2, 255}))
+	})
+
+	It("completes a partial reservation on the existing reserved attribute", func() {
+		b := makeTestBlock()
+		b.allocateAttrib([]int{0, 1, 2}, model.AllocationAttribute{HandleID: &rsvd.Handle, ActiveOwnerAttrs: map[string]string{"note": rsvd.Note}})
+		changed, err := b.ensureHostReserved(rsvd)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(changed).To(BeTrue())
+		Expect(reservedOrdinals(b)).To(Equal([]int{0, 1, 2, 255}))
+		Expect(b.Attributes).To(HaveLen(1))
+		b.validate()
+	})
+
+	It("refuses, changing nothing, when a reserved address is held by another handle", func() {
+		b := makeTestBlock()
+		b.allocate([]int{1}, "k8s-pod-network.pod")
+		changed, err := b.ensureHostReserved(rsvd)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("100.64.0.1"))
+		Expect(err.Error()).To(ContainSubstring("k8s-pod-network.pod"))
+		Expect(changed).To(BeFalse())
+		Expect(b.allocatedOrdinals()).To(Equal([]int{1}))
+	})
+})
