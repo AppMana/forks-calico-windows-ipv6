@@ -17,6 +17,7 @@ package policysets
 import (
 	"fmt"
 	"net"
+	"reflect"
 	"strings"
 
 	log "github.com/sirupsen/logrus"
@@ -47,6 +48,10 @@ type PolicySets struct {
 
 	// staticACLRules contains the list of static endpoint ACL rules.
 	staticACLRules []*hns.ACLPolicy
+
+	useSetPolicies     bool
+	activeDesiredSets  map[string]SetPolicySpec
+	knownServiceSlices map[string]map[ipPortSliceKey]struct{}
 }
 
 func NewPolicySets(hns HNSAPI, ipsets []IPSetCache, reader StaticRulesReader) *PolicySets {
@@ -73,6 +78,12 @@ func (s *PolicySets) AddOrReplacePolicySet(setId string, policy any) {
 	// we can easily tell which Policy sets are impacted when a IP set is modified.
 	var rules []*hns.ACLPolicy
 	var policyIpSetIds set.Set[string]
+	var desiredSets map[string]SetPolicySpec
+	if s.useSetPolicies {
+		desiredSets = map[string]SetPolicySpec{}
+	}
+	s.activeDesiredSets = desiredSets
+	defer func() { s.activeDesiredSets = nil }()
 
 	setMetadata := PolicySetMetadata{
 		SetId: setId,
@@ -102,6 +113,7 @@ func (s *PolicySets) AddOrReplacePolicySet(setId string, policy any) {
 		Policy:            policy,
 		Members:           rules,
 		IpSetIds:          policyIpSetIds,
+		SetPolicies:       desiredSets,
 	}
 	s.policySetIdToPolicySet[setMetadata.SetId] = policySet
 }
@@ -194,17 +206,24 @@ func (s *PolicySets) ProcessIpSetUpdate(ipSetId string) []string {
 	}
 
 	log.WithFields(log.Fields{"IPSetId": ipSetId, "Policies": stalePolicies}).Info("Associated policies need to be refreshed")
+	var changedPolicies []string
 	for _, policyId := range stalePolicies {
 		policySet := s.policySetIdToPolicySet[policyId]
 		if policySet == nil {
 			log.WithFields(log.Fields{"IPSetId": ipSetId, "Policy": policyId}).Error("Unable to find Policy set, this set will be skipped")
 			continue
 		}
+		oldMembers := policySet.Members
 		s.AddOrReplacePolicySet(policySet.SetId, policySet.Policy)
+		newPolicySet := s.policySetIdToPolicySet[policyId]
+		if s.useSetPolicies && newPolicySet != nil && reflect.DeepEqual(oldMembers, newPolicySet.Members) {
+			continue
+		}
+		changedPolicies = append(changedPolicies, policyId)
 	}
 
-	// Return the policies which were recalculated as a result of this update
-	return stalePolicies
+	// Return only policies whose rendered endpoint ACL rules actually changed.
+	return changedPolicies
 }
 
 // getPoliciesByIpSetId locates any Policy set(s) which reference the provided IP set
@@ -367,23 +386,19 @@ func (s *PolicySets) protoRuleToHnsRules(policyId string, pRule *proto.Rule, isI
 	// DstIpPort sets - these cannot co-exist with other fields, so do them first and short-circuit if set.
 	//
 	if len(ruleCopy.DstIpPortSetIds) > 0 {
+		if s.useSetPolicies && s.activeDesiredSets != nil {
+			rules, err := s.renderDstIPPortSetRulesWithSetPolicies(policyId, ruleCopy, aclPolicy, effectiveIPVersion, s.activeDesiredSets)
+			if err != nil {
+				logCxt.Warn("DstIpPortSetIds could not be resolved, rule will be skipped")
+				return nil, err
+			}
+			return rules, nil
+		}
+
 		ipsetMembers, err := s.getIPSetAddresses(ruleCopy.DstIpPortSetIds)
 		if err != nil {
 			logCxt.Warn("DstIpPortSetIds could not be resolved, rule will be skipped")
 			return nil, err
-		}
-
-		parseIPPortMember := func(m string) (string, uint16, string) {
-			// Split out address.
-			splits := strings.Split(m, ",")
-			addr := splits[0]
-			protoPort := splits[1]
-
-			// Split port and protocol.
-			splits = strings.Split(protoPort, ":")
-			protocol := protocolNameToNumber(splits[0])
-			port := splits[1]
-			return addr, protocol, port
 		}
 
 		// Each member includes both an address and a port.
@@ -401,7 +416,10 @@ func (s *PolicySets) protoRuleToHnsRules(policyId string, pRule *proto.Rule, isI
 		orderedPolicyMembers := []*policyMembers{}
 		for _, m := range ipsetMembers {
 			// The member should be of the format <IP>,(tcp|udp):<port number>
-			addr, proto, port := parseIPPortMember(m)
+			addr, proto, port, ok := parseIPPortMember(m)
+			if !ok {
+				continue
+			}
 			filteredAddr, filteredAll := filterNets([]string{addr}, effectiveIPVersion)
 			if filteredAll {
 				continue
@@ -451,6 +469,12 @@ func (s *PolicySets) protoRuleToHnsRules(policyId string, pRule *proto.Rule, isI
 			logCxt.WithField("protoNum", p.Number).Debug("Adding Protocol number condition")
 			aclPolicy.Protocol = uint16(p.Number)
 		}
+	}
+
+	if s.useSetPolicies && s.activeDesiredSets != nil && (len(ruleCopy.SrcIpSetIds) > 0 || len(ruleCopy.DstIpSetIds) > 0) {
+		return s.renderSelectorRuleWithSetPolicies(
+			policyId, pRule, ruleCopy, aclPolicy, isInbound, effectiveIPVersion, ipPortsPerRule, s.activeDesiredSets,
+		)
 	}
 
 	//
@@ -734,6 +758,18 @@ func (s *PolicySets) getIPSetAddresses(setIds []string) ([]string, error) {
 	}
 
 	return addresses, nil
+}
+
+func parseIPPortMember(m string) (string, uint16, string, bool) {
+	addr, protoPort, ok := strings.Cut(m, ",")
+	if !ok {
+		return "", 0, "", false
+	}
+	protoName, port, ok := strings.Cut(protoPort, ":")
+	if !ok {
+		return "", 0, "", false
+	}
+	return addr, protocolNameToNumber(protoName), port, true
 }
 
 // protocolNameToNumber converts a protocol name to its numeric representation (returned as string)

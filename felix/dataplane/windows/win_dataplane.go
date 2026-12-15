@@ -187,7 +187,7 @@ func NewWinDataplaneDriver(hns hns.API, config Config) *WindowsDataplane {
 	dp.RegisterManager(dpsets.NewIPSetsManager("ipv4", ipSetsV4, config.MaxIPSetSize))
 	dp.RegisterManager(dpsets.NewIPSetsManager("ipv6", ipSetsV6, config.MaxIPSetSize))
 	dp.RegisterManager(newPolicyManager(dp.policySets))
-	dp.endpointMgr = newEndpointManager(hns, dp.policySets)
+	dp.endpointMgr = newEndpointManagerWithHCN(hns, hcn.API{}, dp.policySets)
 	dp.endpointMgr.ensureEndpointMTU = config.EnsureEndpointMTU
 	dp.RegisterManager(dp.endpointMgr)
 	ipSetsV4.SetCallback(dp.endpointMgr.OnIPSetsUpdate)

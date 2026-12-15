@@ -1,4 +1,4 @@
-// Copyright (c) 2019-2020 Tigera, Inc. All rights reserved.
+// Copyright (c) 2019-2026 Tigera, Inc. All rights reserved.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// This package re-exports the HCN API as a struct sot that it can be shimmed and UTs can run on Linux.
+// This package re-exports the HCN API as a struct so that it can be shimmed and UTs can run on Linux.
 package hcn
 
 import realhcn "github.com/Microsoft/hcsshim/hcn"
@@ -23,11 +23,35 @@ type HostComputeNetwork = realhcn.HostComputeNetwork
 type RemoteSubnetRoutePolicySetting = realhcn.RemoteSubnetRoutePolicySetting
 type PolicyNetworkRequest = realhcn.PolicyNetworkRequest
 type NetworkPolicy = realhcn.NetworkPolicy
+type NetworkPolicyType = realhcn.NetworkPolicyType
+type SetPolicySetting = realhcn.SetPolicySetting
+type SetPolicyType = realhcn.SetPolicyType
+type ModifyNetworkSettingRequest = realhcn.ModifyNetworkSettingRequest
+type NetworkResourceType = realhcn.NetworkResourceType
+type RequestType = realhcn.RequestType
 
 const (
-	RemoteSubnetRoute = realhcn.RemoteSubnetRoute
+	RemoteSubnetRoute        = realhcn.RemoteSubnetRoute
+	SetPolicy                = realhcn.SetPolicy
+	SetPolicyTypeIpSet       = realhcn.SetPolicyTypeIpSet
+	SetPolicyTypeNestedIpSet = realhcn.SetPolicyTypeNestedIpSet
 )
 
-func (_ API) ListNetworks() ([]HostComputeNetwork, error) {
+var (
+	NetworkResourceTypePolicy = realhcn.NetworkResourceTypePolicy
+	RequestTypeAdd            = realhcn.RequestTypeAdd
+	RequestTypeRemove         = realhcn.RequestTypeRemove
+	RequestTypeUpdate         = realhcn.RequestTypeUpdate
+)
+
+func (API) ListNetworks() ([]HostComputeNetwork, error) {
 	return realhcn.ListNetworks()
+}
+
+func (API) SetPolicySupported() error {
+	return realhcn.SetPolicySupported()
+}
+
+func (API) ModifyNetworkSettings(network *HostComputeNetwork, request *ModifyNetworkSettingRequest) error {
+	return network.ModifyNetworkSettings(request)
 }

@@ -83,8 +83,10 @@ type endpointManager struct {
 	lastCacheUpdate time.Time
 	// passStart is when the current CompleteDeferredWork pass began. A pass
 	// lists HNS endpoints at most once, however many workloads are waiting.
-	passStart time.Time
+	passStart       time.Time
 	hns             hnsInterface
+	hcn             hcnSetPolicyInterface
+	setPoliciesDirty bool
 
 	// pendingIPSetUpdate stores any ipset id which has been updated.
 	pendingIPSetUpdate set.Set[string]
@@ -141,6 +143,13 @@ type hnsInterface interface {
 func newEndpointManager(hnsInterface hnsInterface,
 	policysets policysets.PolicySetsDataplane,
 ) *endpointManager {
+	return newEndpointManagerWithHCN(hnsInterface, nil, policysets)
+}
+
+func newEndpointManagerWithHCN(hnsInterface hnsInterface,
+	hcnInterface hcnSetPolicyInterface,
+	policysets policysets.PolicySetsDataplane,
+) *endpointManager {
 	var networkName string
 	if os.Getenv(envNetworkName) != "" {
 		networkName = os.Getenv(envNetworkName)
@@ -165,18 +174,28 @@ func newEndpointManager(hnsInterface hnsInterface,
 	sort.Strings(hostIPv4s)
 
 	mgr := &endpointManager{
-		hns:                    hnsInterface,
-		hnsNetworkRegexp:       networkNameRegexp,
-		policysetsDataplane:    policysets,
-		addressToEndpointId:    make(map[string]string),
-		activeWlEndpoints:      map[types.WorkloadEndpointID]*proto.WorkloadEndpoint{},
-		activeWlACLPolicies:    map[types.WorkloadEndpointID][]*hns.ACLPolicy{},
-		activeHnsEndpointIds:   map[types.WorkloadEndpointID]string{},
-		pendingWlEpUpdates:     map[types.WorkloadEndpointID]*proto.WorkloadEndpoint{},
-		pendingIPSetUpdate:     set.New[string](),
-		hostAddrs:              hostIPv4s,
+		hns:                  hnsInterface,
+		hnsNetworkRegexp:     networkNameRegexp,
+		policysetsDataplane:  policysets,
+		addressToEndpointId:  make(map[string]string),
+		activeWlEndpoints:    map[types.WorkloadEndpointID]*proto.WorkloadEndpoint{},
+		activeWlACLPolicies:  map[types.WorkloadEndpointID][]*hns.ACLPolicy{},
+		activeHnsEndpointIds: map[types.WorkloadEndpointID]string{},
+		pendingWlEpUpdates:   map[types.WorkloadEndpointID]*proto.WorkloadEndpoint{},
+		pendingIPSetUpdate:   set.New[string](),
+		hostAddrs:            hostIPv4s,
 	}
 	mgr.getIPv6Addrs = mgr.getCurrentIPv6Addrs
+	if hcnInterface != nil {
+		if err := hcnInterface.SetPolicySupported(); err != nil {
+			log.WithError(err).Info("HCN SetPolicy not supported; using inline endpoint ACLs")
+		} else if sp, ok := policysets.(setPolicyProvider); ok {
+			log.Info("Enabling HCN SetPolicy rendering for flow-preserving endpoint ACL updates")
+			sp.EnableSetPolicies(true)
+			mgr.hcn = hcnInterface
+			mgr.setPoliciesDirty = true
+		}
+	}
 	return mgr
 }
 
@@ -186,6 +205,7 @@ func (m *endpointManager) OnHostAddrsUpdate(hostAddrs []string) {
 
 func (m *endpointManager) OnIPSetsUpdate(ipSetId string) {
 	m.pendingIPSetUpdate.Add(ipSetId)
+	m.setPoliciesDirty = true
 }
 
 // OnUpdate is called by the main dataplane driver loop during the first phase. It processes
@@ -196,21 +216,32 @@ func (m *endpointManager) OnUpdate(msg any) {
 		log.WithField("workloadEndpointId", msg.Id).Info("Processing WorkloadEndpointUpdate")
 		id := types.ProtoToWorkloadEndpointID(msg.GetId())
 		m.pendingWlEpUpdates[id] = msg.Endpoint
+		m.setPoliciesDirty = true
 		m.refreshWorkloadHostExemptions(msg.Endpoint)
 	case *proto.WorkloadEndpointRemove:
 		log.WithField("workloadEndpointId", msg.Id).Info("Processing WorkloadEndpointRemove")
 		id := types.ProtoToWorkloadEndpointID(msg.GetId())
 		m.pendingWlEpUpdates[id] = nil
+		m.setPoliciesDirty = true
 	case *proto.ActivePolicyUpdate:
 		if model.KindIsStaged(msg.Id.Kind) {
 			log.WithField("policyID", msg.Id).Debug("Skipping ActivePolicyUpdate with staged policy")
 			return
 		}
 		log.WithField("policyID", msg.Id).Info("Processing ActivePolicyUpdate")
-		m.ProcessPolicyProfileUpdate(policysets.PolicyNamePrefix + msg.Id.Name)
+		m.setPoliciesDirty = true
+		m.ProcessPolicyProfileUpdate(policyIDToString(policysets.PolicyNamePrefix, msg.Id))
+	case *proto.ActivePolicyRemove:
+		if model.KindIsStaged(msg.Id.Kind) {
+			return
+		}
+		m.setPoliciesDirty = true
 	case *proto.ActiveProfileUpdate:
 		log.WithField("profileId", msg.Id).Info("Processing ActiveProfileUpdate")
-		m.ProcessPolicyProfileUpdate(policysets.ProfileNamePrefix + msg.Id.Name)
+		m.setPoliciesDirty = true
+		m.ProcessPolicyProfileUpdate(profileIDToString(policysets.ProfileNamePrefix, msg.Id.Name))
+	case *proto.ActiveProfileRemove:
+		m.setPoliciesDirty = true
 	}
 }
 
@@ -318,16 +349,24 @@ func (m *endpointManager) refreshPendingWlEpUpdates(updatedPolicies []string) {
 		}
 
 		var activePolicies []string
-		profilesApply := true
-
-		if len(workload.Tiers) > 0 {
-			activePolicies = append(activePolicies, policyIDsToStrings(policysets.PolicyNamePrefix, workload.Tiers[0].IngressPolicies)...)
-			activePolicies = append(activePolicies, policyIDsToStrings(policysets.PolicyNamePrefix, workload.Tiers[0].EgressPolicies)...)
-
-			if len(workload.Tiers[0].IngressPolicies) > 0 && len(workload.Tiers[0].EgressPolicies) > 0 {
-				profilesApply = false
+		var anyIngress, anyEgress, defaultIngress, defaultEgress bool
+		for _, t := range workload.Tiers {
+			if len(t.IngressPolicies) > 0 {
+				anyIngress = true
+				if t.Name == names.DefaultTierName {
+					defaultIngress = true
+				}
+				activePolicies = append(activePolicies, policyIDsToStrings(policysets.PolicyNamePrefix, t.IngressPolicies)...)
+			}
+			if len(t.EgressPolicies) > 0 {
+				anyEgress = true
+				if t.Name == names.DefaultTierName {
+					defaultEgress = true
+				}
+				activePolicies = append(activePolicies, policyIDsToStrings(policysets.PolicyNamePrefix, t.EgressPolicies)...)
 			}
 		}
+		profilesApply := (!anyIngress || !defaultIngress) || (!anyEgress || !defaultEgress)
 
 		if profilesApply && len(workload.ProfileIds) > 0 {
 			activePolicies = append(activePolicies, profileIDsToStrings(policysets.ProfileNamePrefix, workload.ProfileIds)...)
@@ -375,6 +414,7 @@ func (m *endpointManager) CompleteDeferredWork() error {
 	for id := range m.pendingIPSetUpdate.All() {
 		m.ProcessIpSetUpdate(id)
 		m.pendingIPSetUpdate.Discard(id)
+		m.setPoliciesDirty = true
 	}
 
 	if m.pendingHostAddrs != nil {
@@ -392,6 +432,12 @@ func (m *endpointManager) CompleteDeferredWork() error {
 			log.Debug("No change to host addresses")
 		}
 		m.pendingHostAddrs = nil
+	}
+
+	hcnNetworks, err := m.syncDesiredSetPoliciesPreACL()
+	if err != nil {
+		log.WithError(err).Error("Failed to synchronize HCN SetPolicies prior to endpoint ACL apply")
+		return err
 	}
 
 	m.passStart = time.Now()
@@ -556,8 +602,16 @@ func (m *endpointManager) CompleteDeferredWork() error {
 		}
 		return ErrUnknownEndpoint
 	}
+	if mtuError != nil {
+		return mtuError
+	}
 
-	return mtuError
+	if err := m.cleanupOrphanSetPoliciesPostACL(hcnNetworks); err != nil {
+		log.WithError(err).Error("Failed to remove unreferenced HCN SetPolicies")
+		return err
+	}
+
+	return nil
 }
 
 // extractUnicastAddrs examines the raw input addresses and returns any unicast IPv4 or IPv6 addresses found.

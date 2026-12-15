@@ -15,6 +15,7 @@
 package ipsets
 
 import (
+	"sort"
 	"strings"
 
 	log "github.com/sirupsen/logrus"
@@ -119,7 +120,14 @@ func (s *IPSets) RemoveMembers(setID string, removedMembers []string) {
 	s.callbackOnUpdate(setID)
 }
 
-// GetIPSetMembers returns all of the members for a given IP set
+// HasIPSet reports whether setID is present in the store, even when it has
+// zero members for this IP family.
+func (s *IPSets) HasIPSet(setID string) bool {
+	return s.ipSetIDToIPSet[setID] != nil
+}
+
+// GetIPSetMembers returns all of the members for a given IP set in
+// deterministic sorted order.
 func (s *IPSets) GetIPSetMembers(setID string) []string {
 	var retVal []string
 
@@ -131,6 +139,7 @@ func (s *IPSets) GetIPSetMembers(setID string) []string {
 	for member := range ipSet.Members.All() {
 		retVal = append(retVal, member)
 	}
+	sort.Strings(retVal)
 
 	// Note: It is very important that nil is returned if there is no ip in an ipset
 	// so that policy rules related to this ipset won't be populated.

@@ -25,8 +25,8 @@ permissions:
 env:
   REGISTRY: ghcr.io/appmana
   IMAGE_NAME: node
-  IMAGE_TAG: v3.33.0-appmana.post.8
-  RELEASE_BRANCH: appmana-v3.33.0
+  IMAGE_TAG: v3.33.1-appmana.post.1
+  RELEASE_BRANCH: appmana-v3.33.1
 
 jobs:
   metadata:
