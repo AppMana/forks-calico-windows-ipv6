@@ -24,6 +24,8 @@ func TestPublishedQualificationRelease(t *testing.T) {
 		{"v1.37.2", "v3.33.0", "7ed1bfa50bde777cede5823d217fd6d23e44fd6f"},
 		{"v1.37.2", "v3.33.0", "555f61c7cbf705f76b72e442b978e6415552e1f1"},
 		{"v1.37.2", "v3.33.0", "b6962c177150d35e964f4fbd6402dd2efe1c5887"},
+		{"v1.37.2", "v3.33.1", "e495583258b077c757dc2e2bdbbd129076ec95ae"},
+		{"v1.37.4", "v3.33.1", "e495583258b077c757dc2e2bdbbd129076ec95ae"},
 	} {
 		t.Run(tc.kubernetesVersion+"/"+tc.revision[:7], func(t *testing.T) {
 			testPublishedQualificationRelease(t, tc.kubernetesVersion, tc.calicoVersion, tc.revision)
